@@ -30,7 +30,7 @@ namespace {
                 continue;
             }
             float distance = BannerBoundDistanceSquared(room->GetRuntimeData().multiBound.get(), center);
-            for (const auto& joined : room->joinedMultiBoundList) {
+            for (const auto& joined : room->GetMultiBoundRoomRuntimeData().joinedMultiBoundList) {
                 distance = std::min(distance, BannerBoundDistanceSquared(joined.get(), center));
             }
             if (!std::isfinite(distance)) {
@@ -55,7 +55,7 @@ namespace {
         if (bound->QWithinPoint(point)) {
             return true;
         }
-        for (const auto& joined : room->joinedMultiBoundList) {
+        for (const auto& joined : room->GetMultiBoundRoomRuntimeData().joinedMultiBoundList) {
             if (joined && joined->QWithinPoint(point)) {
                 return true;
             }

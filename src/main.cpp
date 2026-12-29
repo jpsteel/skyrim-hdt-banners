@@ -3,23 +3,13 @@
 #include "Utility.h"
 #include "BannerDegradation.h"
 
-extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = []() {
-    SKSE::PluginVersionData v{};
-    v.PluginVersion(REL::Version(1, 1, 0, 0));
-    v.PluginName("BannerPhysics");
-    v.AuthorName("Banner Physics");
-    v.UsesAddressLibrary();
-    v.UsesNoStructs();
-    return v;
-}();
-
-extern "C" __declspec(dllexport) bool SKSEAPI SKSEPlugin_Query(const SKSE::QueryInterface* skse,
-                                                               SKSE::PluginInfo* info) {
-    info->infoVersion = SKSE::PluginInfo::kVersion;
-    info->name = "BannerPhysics";
-    info->version = REL::Version(1, 1, 0, 0).pack();
-    return !skse->IsEditor() && BP::supportsRuntime(skse->RuntimeVersion());
-}
+SKSEPluginInfo(
+    .Version = {1, 3, 0, 0},
+    .Name = "BannerPhysics",
+    .Author = "Banner Physics",
+    .StructCompatibility = SKSE::StructCompatibility::Independent,
+    .RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary
+)
 
 namespace {
 

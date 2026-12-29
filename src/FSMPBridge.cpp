@@ -203,9 +203,11 @@ namespace BP {
             return false;
         }
         const auto& v = api->getVersionInfo();
-        if (v.interfaceVersion.major != 2 || v.bulletVersion.major != 3 || v.bulletVersion.minor != 24 ||
-            v.bulletVersion.patch != 0) {
-            logger::critical("Incompatible FSMP addon/Bullet ABI; no hooks installed");
+        // FSMP betas change the Bullet patch number without changing the struct layouts used here.
+        if (v.interfaceVersion.major != 2 || v.bulletVersion.major != 3 || v.bulletVersion.minor != 24) {
+            logger::critical("Incompatible FSMP addon/Bullet ABI (interface {}.{}, Bullet {}.{}.{}); no hooks installed",
+                             v.interfaceVersion.major, v.interfaceVersion.minor, v.bulletVersion.major,
+                             v.bulletVersion.minor, v.bulletVersion.patch);
             return false;
         }
         if (!verifyStock()) {
