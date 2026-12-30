@@ -1,0 +1,69 @@
+# Reusable build: compiles BannerPhysics.dll with CMake + vcpkg (RelWithDebInfo) and uploads
+# the binaries as an artifact. Called by build.yaml (CI) and any later release workflow,
+# so the toolchain is defined in exactly one place.
+name: "_build"
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: "Name for the uploaded binaries artifact."
+        type: string
+        default: BannerPhysics-binaries
+      ref:
+        description: "Git ref to build. Empty = the triggering commit."
+        type: string
+        default: ""
+    outputs:
+      artifact-name:
+        description: "Artifact name the binaries were uploaded under."
+        value: ${{ inputs.artifact-name }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (CMake, RelWithDebInfo)
+    runs-on: windows-2022
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Prepare cache dir
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path .vcpkg-cache | Out-Null
+
+      - name: Configure
+        run: cmake --preset default
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Stage binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item "build/RelWithDebInfo/BannerPhysics.dll" staging/
+          Copy-Item "build/RelWithDebInfo/BannerPhysics.pdb" staging/ -ErrorAction SilentlyContinue
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: staging/*
+          if-no-files-found: error
