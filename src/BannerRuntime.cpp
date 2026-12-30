@@ -1,4 +1,6 @@
 #include "BannerRuntime.h"
+#include "BannerConfig.h"
+#include "PhysicsBone.h"
 #include "FSMPBridge.h"
 
 namespace {
@@ -30,7 +32,7 @@ namespace {
                 continue;
             }
             float distance = BannerBoundDistanceSquared(room->GetRuntimeData().multiBound.get(), center);
-            for (const auto& joined : room->joinedMultiBoundList) {
+            for (const auto& joined : room->GetMultiBoundRoomRuntimeData().joinedMultiBoundList) {
                 distance = std::min(distance, BannerBoundDistanceSquared(joined.get(), center));
             }
             if (!std::isfinite(distance)) {
@@ -55,7 +57,7 @@ namespace {
         if (bound->QWithinPoint(point)) {
             return true;
         }
-        for (const auto& joined : room->joinedMultiBoundList) {
+        for (const auto& joined : room->GetMultiBoundRoomRuntimeData().joinedMultiBoundList) {
             if (joined && joined->QWithinPoint(point)) {
                 return true;
             }
@@ -122,87 +124,275 @@ namespace hdt {
         return runtime;
     }
 
-    void BannerRuntime::AddSkinnedMeshSystem(SkinnedMeshSystem* system) {
-        auto* s = static_cast<SkyrimSystem*>(system);
-        for (auto& base : s->bannerConstraints()) {
-            if (BP::isSpring(base.get())) {
-                auto* c = static_cast<StiffSpringConstraint*>(base.get());
-                c->setOverrideNumSolverIterations(24);
-                m_springs.insert(c);
-                m_fabric.push_back(c);
-                c->m_scaleA = c->m_boneA->m_currentTransform.getScale();
-                c->m_scaleB = c->m_boneB->m_currentTransform.getScale();
-            }
+    void BannerRuntime::DestroyBannerSystem(hdt::IPluginSystem* system) {
+        if (!system) {
+            return;
         }
-        SkyrimPhysicsWorld::get()->addSkinnedMeshSystem(system);
-    }
-
-    void BannerRuntime::RemoveSkinnedMeshSystem(SkinnedMeshSystem* system) {
-        SkyrimPhysicsWorld::get()->removeSkinnedMeshSystem(system);
-        for (auto& base : system->bannerConstraints()) {
-            if (BP::isSpring(base.get())) {
-                auto* c = static_cast<StiffSpringConstraint*>(base.get());
-                m_springs.erase(c);
-                std::erase(m_fabric, c);
-            }
+        std::erase_if(m_pendingFields, [system](const auto& pending) {
+            return pending.first == system;
+        });
+        {
+            std::lock_guard guard(m_windLock);
+            m_windSystems.erase(system);
         }
-    }
-
-    void BannerRuntime::RefreshConstraints() {
-        m_springs.clear();
-        m_fabric.clear();
-        for (auto& instance : m_bannerInstances) {
-            for (auto& base : instance.system->bannerConstraints()) {
-                if (BP::isSpring(base.get())) {
-                    auto* c = static_cast<StiffSpringConstraint*>(base.get());
-                    m_springs.insert(c);
-                    m_fabric.push_back(c);
+        system->destroy();
+        // The game can reuse the model, and the next wall check and system start from its nodes.
+        if (const auto saved = m_savedPoses.extract(system)) {
+            for (const auto& [node, local] : saved.mapped()) {
+                node->local = local;
+            }
+            for (const auto& [node, local] : saved.mapped()) {
+                if (node->parent) {
+                    RE::NiUpdateData updateData;
+                    node->UpdateWorldData(&updateData);
                 }
             }
         }
     }
 
-    void BannerRuntime::BeforeFrame() {
-        auto* world = SkyrimPhysicsWorld::get();
-        {
-            auto lock = world->lockSimulation();
+    void BannerRuntime::SaveBannerPose(hdt::IPluginSystem* system) {
+        std::vector<std::pair<int, std::uint32_t>> order;
+        for (std::uint32_t i = 0; i < system->boneCount(); ++i) {
+            int depth = 0;
+            for (const RE::NiAVObject* node = system->boneNode(i); node; node = node->parent) {
+                ++depth;
+            }
+            if (depth) {
+                order.emplace_back(depth, i);
+            }
         }
+        std::ranges::sort(order);
+        auto& saved = m_savedPoses[system];
+        saved.clear();
+        for (const auto& [depth, index] : order) {
+            auto* node = system->boneNode(index);
+            saved.emplace_back(hdt::make_nismart(node), node->local);
+        }
+    }
+
+    void BannerRuntime::PreStep() {
+        std::lock_guard guard(m_windLock);
+        for (const auto& [system, bones] : m_windSystems) {
+            for (const auto& bone : bones) {
+                hdt::Vec3 stock;
+                if (!system->getWindForce(bone.index, stock)) {
+                    continue;
+                }
+                const btVector3 force(stock.x, stock.y, stock.z);
+                const float length = force.length();
+                if (length <= 0.f) {
+                    continue;
+                }
+                const float multiplier = BannerWindScaleFactor(system->getBoneScale(bone.index));
+                const float edge = static_cast<float>(bone.column - 2);
+                btVector3 side(1, 0, 0);
+                hdt::BodyState body;
+                if (system->getBodyState(bone.index, body)) {
+                    const btQuaternion q(body.rotation.x, body.rotation.y, body.rotation.z, body.rotation.w);
+                    side = quatRotate(q, btVector3(1, 0, 0));
+                }
+                const auto wind = force * multiplier;
+                const auto extra = force * (multiplier - 1.0f) + wind * (edge * .225f) + side * (wind.length() * edge * .2f);
+                system->applyCentralForce(bone.index, {extra.x(), extra.y(), extra.z()});
+            }
+        }
+    }
+
+    void BannerRuntime::BeforeFrame(bool gamePaused) {
         m_loading = BP::loading();
+        if (m_loading) {
+            m_wallChecks.clear();
+        }
+        m_stepIdle = gamePaused;
         BP::BeginBannerWorldQueries();
+        SnapshotProjectiles();
         SyncAllBanners();
         ResolveBannerRooms();
         SyncBannerMagic();
         SyncBannerDamage();
-        HoldBannerAnchors();
+        SyncActorColliders();
     }
 
     void BannerRuntime::BeforeWrite() {
-        auto* world = SkyrimPhysicsWorld::get();
-        auto lock = world->lockSimulation();
         m_loading = BP::loading();
-        if (m_loading || !world->m_pendingTransformUpdate) {
+        if (m_loading) {
+            m_pendingFields.clear();
             return;
         }
         BP::BeginBannerWorldQueries();
-        HoldBannerAnchors();
-        CollideBannerWithActors();
-        StabilizeBannerFabric();
+        ApplyBannerTuning();
+        DetectBannerActorHits();
+        for (const auto& [system, field] : m_pendingFields) {
+            system->applyForceField(field);
+        }
+        m_pendingFields.clear();
         ApplyBannerArrowPins();
-        CollideBannerWithWorld();
-        HoldBannerAnchors();
+        KeepBannersOffWalls();
+    }
+
+    void BannerRuntime::KeepBannersOffWalls() {
+        // A bone that swings around a corner is let out over a few frames.
+        constexpr float maxPush = 10.f;
+        constexpr float maxSlope = .5f;
+        constexpr int passes = 2;
+        for (auto& instance : m_bannerInstances) {
+            const auto& wall = instance.wall;
+            const std::size_t step = BannerGridStep(instance.bones);
+            if (!instance.system || !step || wall.side == 0) {
+                continue;
+            }
+            const auto moved = [&](std::size_t pin, std::size_t bone) {
+                const auto* node = instance.bones[bone] ? instance.bones[bone].node() : nullptr;
+                return node && (node->world.translate - wall.pins[pin]).SqrLength() > 4.f;
+            };
+            if (moved(0, 0) || moved(1, 4)) {
+                continue;
+            }
+            const auto origin = convertNi(wall.origin), xAxis = convertNi(wall.xAxis), zAxis = convertNi(wall.zAxis);
+            const auto out = convertNi(wall.yAxis) * -wall.side;
+            std::array<hdt::BodyState, 75> bodies{};
+            std::array<btVector3, 75> positions{};
+            std::array<bool, 75> free{};
+            std::array<float, 75> pushed{};
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                if (instance.bones[i] && instance.system->getBodyState(instance.bones[i].id(), bodies[i])) {
+                    positions[i] = {bodies[i].position.x, bodies[i].position.y, bodies[i].position.z};
+                    free[i] = !instance.bones[i].isFixed();
+                }
+            }
+            for (const auto& [id, arrow] : instance.arrows) {
+                for (const auto bone : arrow.piercedBones) {
+                    if (arrow.pinned && bone < free.size()) {
+                        free[bone] = false;
+                    }
+                }
+            }
+            for (int pass = 0; pass < passes; ++pass) {
+                for (std::size_t node = 0; node < positions.size(); ++node) {
+                    // The cloth between bones has to stay out as well.
+                    const std::size_t row = node / 5, column = node % 5;
+                    const std::size_t top = row - row % step, left = column - column % step;
+                    const std::size_t bottom = row % step ? top + step : top, right = column % step ? left + step : left;
+                    const std::array<std::size_t, 4> ids{top * 5 + left, top * 5 + right, bottom * 5 + left,
+                                                         bottom * 5 + right};
+                    btVector3 at(0, 0, 0);
+                    float give = 0;
+                    std::array<float, 4> weights{};
+                    bool whole = true;
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        whole = whole && instance.bones[ids[i]];
+                        at += positions[ids[i]] * .25f;
+                        for (const auto other : ids) {
+                            weights[i] += other == ids[i] ? .25f : 0.f;
+                        }
+                        give += free[ids[i]] ? .25f * weights[i] : 0.f;
+                    }
+                    if (!whole || give <= 0) {
+                        continue;
+                    }
+                    const auto offset = at - origin;
+                    const float distance = wall.At(offset.dot(xAxis), offset.dot(zAxis));
+                    if (distance == BannerWallSurface::kNone) {
+                        continue;
+                    }
+                    float depth = kBannerWallMargin - offset.dot(out) - distance;
+                    // The top row can hang inside the wall, and pulling the cloth far out of it would overstretch it.
+                    const float room = maxSlope * wall.drop * static_cast<float>(row);
+                    depth = std::min(depth + wall.folds[node], room - (at - positions[left]).dot(out));
+                    if (depth <= 0) {
+                        continue;
+                    }
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        // Corners that are the same bone share its push.
+                        if (free[ids[i]]) {
+                            const float push = std::min(depth * .25f / give, maxPush - pushed[ids[i]]);
+                            positions[ids[i]] += out * push;
+                            pushed[ids[i]] += push;
+                        }
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                if (pushed[i] <= 0) {
+                    continue;
+                }
+                auto& body = bodies[i];
+                btVector3 velocity(body.linearVelocity.x, body.linearVelocity.y, body.linearVelocity.z);
+                velocity -= out * std::min(velocity.dot(out), 0.f);
+                body.position = BP::ToVec3(positions[i]);
+                body.linearVelocity = BP::ToVec3(velocity);
+                instance.system->setBodyState(instance.bones[i].id(), body);
+            }
+        }
+    }
+
+    void BannerRuntime::ApplyBannerTuning() {
+        for (auto& instance : m_bannerInstances) {
+            if (instance.tuned || !instance.system) {
+                continue;
+            }
+            instance.tuned = true;
+            for (std::uint32_t i = 0; i < instance.system->boneCount(); ++i) {
+                const BP::Bone bone(instance.system, i);
+                if (bone.isFixed()) {
+                    continue;
+                }
+                const std::string_view name(bone.name());
+                if (name.starts_with("BP_FSMP_") || name.starts_with("BP_RopeBone_")) {
+                    instance.system->setMassScale(i, BP::Settings::fBannerWeightMult);
+                }
+                instance.system->setAngularFactor(i, {0, 0, 0});
+            }
+        }
+    }
+
+    void BannerRuntime::CapturePoses() {
+        for (auto& instance : m_bannerInstances) {
+            instance.pose.captured = true;
+            for (std::size_t i = 0; i < instance.bones.size(); ++i) {
+                const auto& bone = instance.bones[i];
+                instance.pose.valid[i] = static_cast<bool>(bone);
+                if (bone) {
+                    instance.pose.position[i] = bone.position();
+                    instance.pose.fixed[i] = bone.isFixed();
+                }
+            }
+        }
+    }
+
+    void BannerRuntime::SnapshotProjectiles() {
+        m_projectiles.clear();
+        m_projectilesFlying = 0;
+        if (m_bannerInstances.empty()) {
+            return;
+        }
+        if (auto* manager = RE::Projectile::Manager::GetSingleton()) {
+            RE::BSSpinLockGuard guard(manager->projectileLock);
+            for (auto h : manager->limited) {
+                m_projectiles.push_back(h);
+            }
+            for (auto h : manager->unlimited) {
+                m_projectiles.push_back(h);
+            }
+            m_projectilesFlying = m_projectiles.size();
+            for (auto h : manager->pending) {
+                m_projectiles.push_back(h);
+            }
+        }
     }
 
     void BannerRuntime::AfterWrite() {
         if (BP::loading()) {
             return;
         }
+        CapturePoses();
         for (auto& instance : m_bannerInstances) {
             if (instance.system && instance.root) {
-                for (auto& base : instance.system->getBones()) {
-                    if (base->m_rig.isStaticOrKinematicObject()) {
+                for (std::uint32_t i = 0; i < instance.system->boneCount(); ++i) {
+                    if (BP::Bone(instance.system, i).isFixed()) {
                         continue;
                     }
-                    auto* node = static_cast<SkyrimBone*>(base.get())->m_node.get();
+                    auto* node = instance.system->boneNode(i);
                     if (!node || !node->parent || node->parent->world.scale <= 0) {
                         continue;
                     }
@@ -259,8 +449,8 @@ namespace hdt {
             RE::NiPoint3 center{};
             unsigned count = 0;
             for (unsigned i = 0; i < 75; ++i) {
-                auto* bone = instance.bones[i];
-                auto* node = bone ? static_cast<SkyrimBone*>(bone)->m_node.get() : nullptr;
+                auto bone = instance.bones[i];
+                auto* node = bone ? bone.node() : nullptr;
                 if (node) {
                     center += node->world.translate;
                     ++count;
@@ -277,8 +467,8 @@ namespace hdt {
             if (!selected && !centerRooms && !anchorRooms) {
                 float extentSquared = 0;
                 for (unsigned i = 0; i < 75; ++i) {
-                    auto* bone = instance.bones[i];
-                    auto* node = bone ? static_cast<SkyrimBone*>(bone)->m_node.get() : nullptr;
+                    auto bone = instance.bones[i];
+                    auto* node = bone ? bone.node() : nullptr;
                     if (node) {
                         extentSquared = std::max(extentSquared, (node->world.translate - center).SqrLength());
                     }
@@ -316,27 +506,28 @@ namespace hdt {
     }
 
     void BannerRuntime::Shutdown() {
-        auto* world = SkyrimPhysicsWorld::get();
-        {
-            auto lock = world->lockSimulation();
-        }
         for (auto& [id, state] : m_bannerDamage) {
             RestoreBannerDamage(state);
         }
         m_bannerDamage.clear();
         m_bannerAttackCycles.clear();
         for (auto& instance : m_bannerInstances) {
-            RemoveSkinnedMeshSystem(instance.system.get());
+            DestroyBannerSystem(instance.system);
         }
+        m_pendingFields.clear();
+        ClearActorCaches();
+        m_projectiles.clear();
+        m_projectilesFlying = 0;
+        m_actorColliders.clear();
         m_bannerMagic.clear();
         m_areaHazards.clear();
         m_hazardScanAge = .5f;
-        m_springs.clear();
-        m_fabric.clear();
         m_bannerInstances.clear();
+        m_wallChecks.clear();
         m_bannerReference = {};
         m_bannerRoot.reset();
-        m_bannerSystem.reset();
+        m_bannerSystem = nullptr;
+        m_damageSlots.clear();
         m_damageTextureModels.clear();
         m_damageWearRanks.clear();
         m_damageGlowTextures.clear();
@@ -347,42 +538,34 @@ namespace hdt {
         m_damageResetRequested = false;
     }
 
-    std::vector<std::pair<SkinnedMeshBone*, btVector3>> BannerRuntime::CaptureWindForces() {
-        std::vector<std::pair<SkinnedMeshBone*, btVector3>> forces;
-        for (auto& instance : m_bannerInstances) {
-            for (auto& bone : instance.system->getBones()) {
-                if (!bone->m_rig.isStaticOrKinematicObject()) {
-                    forces.emplace_back(bone.get(), bone->m_rig.getTotalForce());
-                }
-            }
-        }
-        return forces;
-    }
-
-    void BannerRuntime::ApplyWindTwist(const std::vector<std::pair<SkinnedMeshBone*, btVector3>>& forces) {
-        for (auto& [bone, before] : forces) {
-            const std::string_view name(bone->m_name.c_str());
-            if (!name.starts_with("BP_FSMP_") || name.empty()) {
-                continue;
-            }
-            const int column = name.back() - '0';
-            if (column < 0 || column > 4) {
-                continue;
-            }
-            auto& rig = bone->m_rig;
-            const auto stockWind = rig.getTotalForce() - before;
-            const float multiplier = BannerWindScaleFactor(bone->m_currentTransform.getScale());
-            const auto wind = stockWind * multiplier;
-
-            rig.applyCentralForce(stockWind * (multiplier - 1.0f));
-            const auto edge = float(column - 2);
-            rig.applyCentralForce(wind * (edge * .225f) +
-                                  rig.getWorldTransform().getBasis().getColumn(0) * (wind.length() * edge * .2f));
-        }
-    }
 }
 
 namespace hdt {
+    bool BannerRuntime::WallsLoaded(RE::TESObjectREFR* reference) {
+        constexpr auto patience = std::chrono::seconds(5);
+        constexpr float reach = 200.f;
+        const auto loaded = [](RE::TESObjectCELL* cell) {
+            const auto* data = cell && cell->IsAttached() ? cell->GetRuntimeData().loadedData : nullptr;
+            return data && data->refsFullyLoaded && !data->criticalQueuedRefCount && !data->queuedRefCount;
+        };
+        if (std::chrono::steady_clock::now() - m_wallChecks[reference->GetFormID()].seen > patience) {
+            return true;
+        }
+        auto* cell = reference->GetParentCell();
+        auto* tes = RE::TES::GetSingleton();
+        if (!loaded(cell) || cell->IsInteriorCell() || !tes) {
+            return loaded(cell);
+        }
+        for (const float x : {-reach, reach}) {
+            for (const float y : {-reach, reach}) {
+                if (!loaded(tes->GetCell(reference->GetPosition() + RE::NiPoint3{x, y, 0}))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void BannerRuntime::SyncBannerInstance(RE::TESObjectREFR* candidate) {
         auto* player = RE::PlayerCharacter::GetSingleton();
         auto* ui = RE::UI::GetSingleton();
@@ -406,8 +589,8 @@ namespace hdt {
             }
         }
         if (m_bannerSystem && !valid) {
-            RemoveSkinnedMeshSystem(m_bannerSystem.get());
-            m_bannerSystem.reset();
+            DestroyBannerSystem(m_bannerSystem);
+            m_bannerSystem = nullptr;
             m_bannerRoot.reset();
             m_bannerReference = {};
         }
@@ -418,7 +601,11 @@ namespace hdt {
         if (!selected || !IsBannerCellAllowed(selected)) {
             return;
         }
-        auto* root = selected->Get3D()->AsNode();
+        auto* object = selected->Get3D();
+        auto* root = object ? object->AsNode() : nullptr;
+        if (!root || !BP::api()) {
+            return;
+        }
         if (root->world.scale > 0.0f) {
             if (auto* node = root->GetObjectByName("BP_PlayerCollider")) {
                 auto center = player->GetPosition();
@@ -427,35 +614,23 @@ namespace hdt {
                     (root->world.rotate.Transpose() * (center - root->world.translate)) / root->world.scale;
             }
         }
-        auto file = DefaultBBP::instance()->scanBBP(root);
-        if (file.first != "SKSE\\Plugins\\hdtSkinnedMeshConfigs\\BP_FSMPGeneric01.xml" &&
-            file.first != "SKSE\\Plugins\\hdtSkinnedMeshConfigs\\BP_FSMPGeneric02.xml" &&
-            file.first != "SKSE\\Plugins\\hdtSkinnedMeshConfigs\\BP_FSMPGeneric03.xml" &&
-            file.first != "SKSE\\Plugins\\hdtSkinnedMeshConfigs\\BP_FSMPGeneric04.xml" &&
-            file.first.find("SKSE\\Plugins\\hdtSkinnedMeshConfigs\\BP_FSMPAll_") != 0) {
-            logger::warn("Marker found but physics path is invalid");
-            return;
-        }
-        auto system = SkyrimSystemCreator().createOrUpdateSystem(root, root, &file, {}, nullptr);
+        const auto physicsFile = BP::BannerPhysicsFile(root);
+        hdt::SystemOptions options;
+        options.physicsFile = physicsFile.c_str();
+        options.gripFlags = hdt::kGripBones;
+        auto* system = BP::api()->createSystem(root, options);
         if (!system) {
             logger::error("Failed to create world cloth system");
             return;
         }
-        for (const auto& bone : system->getBones()) {
-            if (!bone->m_rig.isStaticOrKinematicObject()) {
-                const std::string_view weightBone(bone->m_name.c_str());
-                if (weightBone.starts_with("BP_FSMP_") || weightBone.starts_with("BP_RopeBone_")) {
-                    BP::ApplyBannerWeight(bone->m_rig, BP::Settings::fBannerWeightMult);
-                }
-                bone->m_rig.setAngularFactor(btVector3(0, 0, 0));
-                bone->m_rig.setAngularVelocity(btVector3(0, 0, 0));
-            }
+        if (system->findBone("BP_FSMP_0_0") < 0) {
+            logger::warn("Marker found but physics path is invalid");
+            system->destroy();
+            return;
         }
-
         m_bannerReference = selected->GetHandle();
         m_bannerRoot = hdt::make_nismart(root);
         m_bannerSystem = system;
-        AddSkinnedMeshSystem(system.get());
     }
 
     void BannerRuntime::SyncAllBanners() {
@@ -506,7 +681,25 @@ namespace hdt {
             std::sort(candidates.begin(), candidates.end(), [&](auto a, auto b) {
                 return distanceToPlayer(a) < distanceToPlayer(b);
             });
+            BannerWalls walls;
+            constexpr auto wallTimePerFrame = std::chrono::milliseconds(4);
+            std::chrono::steady_clock::duration wallTime{};
+            std::erase_if(m_wallChecks, [&](const auto& check) {
+                return std::ranges::none_of(candidates, [&](auto handle) {
+                    const auto ref = handle.get();
+                    return ref && ref->GetFormID() == check.first;
+                });
+            });
             for (auto handle : candidates) {
+                if (const auto waiting = handle.get(); BP::Settings::bClearWalls && waiting) {
+                    if (!WallsLoaded(waiting.get())) {
+                        continue;
+                    }
+                    if (wallTime > wallTimePerFrame) {
+                        m_bannerScanTimer = 0;
+                        break;
+                    }
+                }
                 if (m_bannerInstances.size() >= static_cast<size_t>(BP::Settings::iMaxPhysicsBanners)) {
                     auto farthest = std::max_element(
                         m_bannerInstances.begin(), m_bannerInstances.end(), [&](const auto& a, const auto& b) {
@@ -515,7 +708,7 @@ namespace hdt {
                     if (distanceToPlayer(handle) >= distanceToPlayer(farthest->reference) * .9f) {
                         break;
                     }
-                    RemoveSkinnedMeshSystem(farthest->system.get());
+                    DestroyBannerSystem(farthest->system);
                     m_bannerInstances.erase(farthest);
                 }
                 auto ref = handle.get();
@@ -524,54 +717,61 @@ namespace hdt {
                 }
                 m_bannerReference = {};
                 m_bannerRoot.reset();
-                m_bannerSystem.reset();
+                m_bannerSystem = nullptr;
+                auto* model = ref->Get3D() ? ref->Get3D()->AsNode() : nullptr;
+                auto& wall = m_wallChecks[ref->GetFormID()].wall;
+                if (BP::Settings::bClearWalls && model && !wall) {
+                    const auto start = std::chrono::steady_clock::now();
+                    wall = walls.MoveOut(ref.get(), model);
+                    wallTime += std::chrono::steady_clock::now() - start;
+                }
                 SyncBannerInstance(ref.get());
                 if (m_bannerSystem) {
+                    logger::info("Banner system created for reference {:08X}", ref->GetFormID());
                     m_bannerInstances.push_back({m_bannerReference, m_bannerRoot, m_bannerSystem, {}});
                     auto& cached = m_bannerInstances.back();
+                    cached.wall = std::exchange(wall, {}).value_or(BannerWallSurface{});
+                    SaveBannerPose(cached.system);
                     for (size_t i = 0; i < cached.bones.size(); ++i) {
                         const auto name = i < 75 ? "BP_FSMP_" + std::to_string(i / 5) + "_" + std::to_string(i % 5)
                                                  : "BP_RopeBone_" + std::to_string(i - 75);
-                        cached.bones[i] = cached.system->findBone(name.c_str());
+                        const auto bone = cached.system->findBone(name.c_str());
+                        if (bone >= 0) {
+                            cached.bones[i] = BP::Bone(cached.system, static_cast<std::uint32_t>(bone));
+                        }
                     }
                     if (!BannerGridStep(cached.bones)) {
                         logger::error("Unsupported banner cloth grid; skipped");
+                        DestroyBannerSystem(cached.system);
                         m_bannerInstances.pop_back();
+                    } else {
+                        std::vector<WindBone> wind;
+                        for (std::size_t i = 0; i < 75; ++i) {
+                            if (cached.bones[i]) {
+                                wind.push_back({cached.bones[i].id(), static_cast<int>(i % 5)});
+                            }
+                        }
+                        std::lock_guard guard(m_windLock);
+                        m_windSystems[cached.system] = std::move(wind);
                     }
                 }
             }
         }
         std::vector<RE::ProjectileHandle> flying;
-        if (!m_bannerInstances.empty()) {
-            if (auto* manager = RE::Projectile::Manager::GetSingleton()) {
-                std::vector<RE::ProjectileHandle> snapshot;
-                {
-                    RE::BSSpinLockGuard guard(manager->projectileLock);
-                    for (auto h : manager->limited) {
-                        snapshot.push_back(h);
-                    }
-                    for (auto h : manager->unlimited) {
-                        snapshot.push_back(h);
-                    }
-                }
-                for (auto h : snapshot) {
-                    auto projectile = h.get();
-                    if (projectile && projectile->As<RE::ArrowProjectile>()) {
-                        flying.push_back(h);
-                    }
-                }
+        for (std::size_t i = 0; i < m_projectilesFlying && i < m_projectiles.size(); ++i) {
+            auto projectile = m_projectiles[i].get();
+            if (projectile && projectile->As<RE::ArrowProjectile>()) {
+                flying.push_back(m_projectiles[i]);
             }
         }
         for (auto& instance : m_bannerInstances) {
             m_bannerReference = instance.reference;
             m_bannerRoot = instance.root;
             m_bannerSystem = instance.system;
-            SyncBannerArrows(instance.arrows, instance.bones, flying);
+            SyncBannerArrows(instance.arrows, instance.bones, instance.pose, flying);
         }
-        if (m_bannerInstances.empty()) {
-            m_bannerReference = {};
-            m_bannerRoot.reset();
-            m_bannerSystem.reset();
-        }
+        m_bannerReference = {};
+        m_bannerRoot.reset();
+        m_bannerSystem = nullptr;
     }
 }

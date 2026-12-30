@@ -1,7 +1,9 @@
 #ifndef BANNER_RUNTIME_H
 #define BANNER_RUNTIME_H
-#include "hdtSkyrimPhysicsWorld.h"
+#include "FSMPBridge.h"
 #include "BannerCollision.h"
+#include "BannerWall.h"
+#include "PhysicsBone.h"
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -10,25 +12,19 @@ namespace hdt {
                           public RE::BSTEventSink<RE::TESSpellCastEvent> {
     public:
         static BannerRuntime& GetSingleton();
-        void BeforeFrame();
+        void BeforeFrame(bool gamePaused);
         void BeforeWrite();
         void AfterWrite();
         void Shutdown();
 
-        bool HasBanners() const {
-            return !m_bannerInstances.empty();
-        }
-
-        void AddSkinnedMeshSystem(SkinnedMeshSystem*);
-        void RemoveSkinnedMeshSystem(SkinnedMeshSystem*);
-        void RefreshConstraints();
-
-        bool OwnsSpring(const StiffSpringConstraint* p) const {
-            return m_springs.contains(p);
-        }
-
-        void ApplyWindTwist(const std::vector<std::pair<SkinnedMeshBone*, btVector3>>&);
-        std::vector<std::pair<SkinnedMeshBone*, btVector3>> CaptureWindForces();
+        void DestroyBannerSystem(hdt::IPluginSystem*);
+        void SaveBannerPose(hdt::IPluginSystem*);
+        void PreStep();
+        void ApplyBannerArrowPins();
+        void QueueBannerPush(hdt::IPluginSystem*, const btVector3& center, const btVector3& direction, float radius,
+                             float falloffPower, float impulse);
+        void KeepBannersOffWalls();
+        void ApplyBannerTuning();
         RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent*,
                                               RE::BSTEventSource<RE::TESCellAttachDetachEvent>*) override;
         void QueueBannerDamageReset();
@@ -41,14 +37,20 @@ namespace hdt {
             bool hit = false;
             bool ropeHit = false;
             RE::ProjectileHandle projectile;
+            btVector3 direction{0, 0, 0};
             std::array<uint8_t, 3> piercedBones{};
-            btVector3 weights{0, 0, 0}, piercedPoint{0, 0, 0}, direction{0, 0, 0};
+            btVector3 weights{0, 0, 0}, piercedPoint{0, 0, 0};
             btVector3 pinLocal{0, 0, 0}, pinTarget{0, 0, 0}, pinVelocity{0, 0, 0};
             float ageAfterHit = 0;
+            btVector3 pinSurface{0, 0, 0}, pinNormal{0, 0, 0};
+            float pinStrain = 0;
             bool pinned = false;
+            bool dampPending = false;
         };
 
         void SyncBannerInstance(RE::TESObjectREFR* candidate);
+        // Whether the walls around a banner are there to check. Gives up waiting after a few seconds.
+        bool WallsLoaded(RE::TESObjectREFR* reference);
         void SyncAllBanners();
         void ResolveBannerRooms();
         void SyncBannerMagic();
@@ -62,42 +64,88 @@ namespace hdt {
         };
 
         std::unordered_map<RE::FormID, BannerMagicState> m_bannerMagic;
-        void CollideBannerWithWorld();
-        void CollideBannerWithActors();
-        void ApplyBannerArrowPins();
+        void DetectBannerActorHits();
+        void ClearActorCaches();
+        void SnapshotProjectiles();
+        void CapturePoses();
+
+        struct PoseNames {
+            RE::NiPointer<RE::NiAVObject> root;
+            std::array<RE::NiPointer<RE::NiAVObject>, 24> nodes;
+            std::vector<RE::NiPointer<RE::NiAVObject>> headgear;
+            unsigned generation = 0;
+        };
+
+        std::vector<RE::ObjectRefHandle> m_hitActors;
+        std::unordered_map<RE::FormID, std::vector<BannerActorShape>> m_hitPrevious;
+        std::unordered_map<RE::FormID, PoseNames> m_poseNames;
+        unsigned m_poseGeneration = 1;
+        float m_hitScan = 0;
+        std::vector<RE::ProjectileHandle> m_projectiles;
+        std::size_t m_projectilesFlying = 0;
+        bool m_stepIdle = false;
+        void SyncActorColliders();
+        void RemoveActorColliders();
+        struct ActorCollider {
+            std::uintptr_t identity = 0;
+            std::uint32_t handle = 0;
+            RE::NiPointer<RE::NiAVObject> node;
+            btVector3 a{0, 0, 0}, b{0, 0, 0};
+            float radius = 0;
+        };
+        std::unordered_map<RE::FormID, std::vector<BannerActorShape>> m_colliderShapes;
+        std::unordered_map<RE::FormID, std::vector<ActorCollider>> m_actorColliders;
         void SyncBannerDamage();
+        struct BannerPose {
+            std::array<btVector3, 88> position{};
+            std::array<bool, 88> valid{};
+            std::array<bool, 88> fixed{};
+            // False until the first simulated pose has been read.
+            bool captured = false;
+        };
         void SyncBannerArrows(std::unordered_map<RE::FormID, BannerArrowState>& arrows,
-                              const std::array<SkinnedMeshBone*, 88>& bones,
+                              const std::array<BP::Bone, 88>& bones, const BannerPose& pose,
                               const std::vector<RE::ProjectileHandle>& flying);
         RE::ObjectRefHandle m_bannerReference;
         RE::NiPointer<RE::NiNode> m_bannerRoot;
-        RE::BSTSmartPointer<SkyrimSystem> m_bannerSystem;
+        hdt::IPluginSystem* m_bannerSystem = nullptr;
+        std::vector<std::pair<hdt::IPluginSystem*, hdt::ForceField>> m_pendingFields;
         float m_bannerScanTimer = 0.0f;
+        struct WallCheck {
+            std::chrono::steady_clock::time_point seen = std::chrono::steady_clock::now();
+            std::optional<BannerWallSurface> wall;
+        };
+        // For banners that have no physics system yet.
+        std::unordered_map<RE::FormID, WallCheck> m_wallChecks;
 
         bool m_loading = false;
-        std::unordered_set<const StiffSpringConstraint*> m_springs;
-        std::vector<StiffSpringConstraint*> m_fabric;
+
+        struct WindBone {
+            std::uint32_t index;
+            int column;
+        };
+        std::mutex m_windLock;
+        std::unordered_map<hdt::IPluginSystem*, std::vector<WindBone>> m_windSystems;
+        // Bone nodes as the model had them before the simulation moved them, parents first.
+        std::unordered_map<hdt::IPluginSystem*, std::vector<std::pair<RE::NiPointer<RE::NiNode>, RE::NiTransform>>> m_savedPoses;
 
         struct BannerInstance {
             RE::ObjectRefHandle reference;
             RE::NiPointer<RE::NiNode> root;
-            RE::BSTSmartPointer<SkyrimSystem> system;
+            hdt::IPluginSystem* system = nullptr;
             std::unordered_map<RE::FormID, BannerArrowState> arrows;
             std::array<btVector3, 88> previousPositions{};
-            std::array<BP::BannerSweepHistory, 88> worldSweeps{};
-            std::array<SkinnedMeshBone*, 88> bones{};
+            std::array<BP::Bone, 88> bones{};
+            BannerPose pose;
             bool worldContactInitialized = false;
             bool roomResolved = false;
-            std::array<BannerWallSupport, 88> wallSupports{};
-            std::array<BannerFaceSupport, 112> faceSupports{};
-            unsigned faceProbeCursor = 0, recoveryProbeCursor = 0;
-            btVector3 recoveryNormal{0, 0, 0}, recoveryDown{0, 0, 0};
+            bool tuned = false;
             bool damageApplied = false;
             std::string damageMask;
+            BannerWallSurface wall;
         };
 
         std::vector<BannerInstance> m_bannerInstances;
-        size_t m_worldProbeCursor = 0;
 
         struct BannerDamagePart {
             RE::NiPointer<RE::BSTriShape> geometry;
@@ -139,9 +187,6 @@ namespace hdt {
 
         void RestoreBannerDamage(BannerDamageState&);
         void UpdateBannerFireGlow(BannerDamagePart&, float);
-        void StabilizeBannerFabric();
-        void HoldBannerAnchors();
-        void CollideBannerFaces(BannerInstance&, RE::bhkWorld*, const std::array<btVector3, 88>&, int&);
         bool ApplyBannerDamagePart(BannerDamageState&, RE::NiNode*, RE::BSTriShape*, unsigned, unsigned, int);
         std::unordered_map<RE::FormID, BannerDamageState> m_bannerDamage;
 
@@ -149,9 +194,13 @@ namespace hdt {
             RE::ATTACK_STATE_ENUM state = RE::ATTACK_STATE_ENUM::kNone;
             bool attacking = false;
             uint64_t serial = 0;
+            BannerSwingGate swing;
+            RE::NiTransform root;
+            bool hasRoot = false;
         };
 
         std::unordered_map<RE::FormID, BannerAttackCycle> m_bannerAttackCycles;
+        std::unordered_map<std::string, std::size_t> m_damageSlots;
         std::unordered_map<std::string, RE::NiPointer<RE::NiNode>> m_damageTextureModels;
         std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> m_damageWearRanks;
         std::unordered_map<std::string, RE::NiPointer<RE::NiSourceTexture>> m_damageGlowTextures;

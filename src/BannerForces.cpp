@@ -1,9 +1,28 @@
 #include "BannerForces.h"
 #include "BannerRuntime.h"
+#include "PhysicsBone.h"
 
 namespace hdt {
+    void BannerRuntime::QueueBannerPush(hdt::IPluginSystem* system, const btVector3& center,
+                                        const btVector3& direction, float radius, float falloffPower, float impulse) {
+        if (!system || !std::isfinite(impulse) || !std::isfinite(radius) || radius <= 0 ||
+            !std::isfinite(direction.length2()) || direction.length2() < .0001f) {
+            return;
+        }
+        hdt::ForceField field;
+        field.shape = hdt::ForceFieldShape::Directional;
+        field.center = BP::ToVec3(center);
+        field.axis = BP::ToVec3(direction.normalized());
+        field.radius = radius;
+        field.falloffPower = falloffPower;
+        field.impulse = impulse;
+        field.maxSpeedDelta = 6000.f;
+        field.maxSpeedAlongPush = 8000.f;
+        m_pendingFields.emplace_back(system, field);
+    }
+
     void BannerRuntime::SyncBannerArrows(std::unordered_map<RE::FormID, BannerArrowState>& m_bannerArrows,
-                                         const std::array<SkinnedMeshBone*, 88>& cachedBones,
+                                         const std::array<BP::Bone, 88>& cachedBones, const BannerPose& pose,
                                          const std::vector<RE::ProjectileHandle>& flying) {
         if (!m_bannerSystem || m_loading) {
             m_bannerArrows.clear();
@@ -16,7 +35,7 @@ namespace hdt {
         }
 
         auto* ui = RE::UI::GetSingleton();
-        if (!ui || ui->GameIsPaused()) {
+        if (!ui || ui->GameIsPaused() || m_stepIdle) {
             return;
         }
         auto* manager = RE::Projectile::Manager::GetSingleton();
@@ -34,14 +53,12 @@ namespace hdt {
         }
         std::unordered_map<RE::FormID, BannerArrowState> next;
         const unsigned gridStep = BannerGridStep(cachedBones);
-        std::array<SkinnedMeshBone*, 75> grid{};
-        std::copy_n(cachedBones.begin(), 75, grid.begin());
         btVector3 minimum(BT_LARGE_FLOAT, BT_LARGE_FLOAT, BT_LARGE_FLOAT),
             maximum(-BT_LARGE_FLOAT, -BT_LARGE_FLOAT, -BT_LARGE_FLOAT);
         bool hasGrid = false;
-        for (auto* bone : cachedBones) {
-            if (bone) {
-                const auto p = bone->m_rig.getWorldTransform().getOrigin();
+        for (std::size_t bi = 0; bi < pose.position.size(); ++bi) {
+            if (pose.valid[bi]) {
+                const auto p = pose.position[bi];
                 minimum.setMin(p);
                 maximum.setMax(p);
                 hasGrid = true;
@@ -181,25 +198,27 @@ namespace hdt {
                 continue;
             }
             float best = 2.0f;
-            SkinnedMeshBone* hitBones[3]{};
+            btVector3 hitPoints[3]{};
+            std::array<uint8_t, 3> hitIndex{};
             float hitWeights[3]{};
             if (!state.hit && delta.length2() > 0.001f) {
                 for (int r = 0; r < 14; r += gridStep) {
                     for (int c = 0; c < 4; c += gridStep) {
-                        SkinnedMeshBone* quad[4]{};
+                        int quad[4]{};
                         const int rows[4]{r, r, r + int(gridStep), r + int(gridStep)},
                             cols[4]{c, c + int(gridStep), c, c + int(gridStep)};
                         for (int i = 0; i < 4; ++i) {
-                            quad[i] = grid[rows[i] * 5 + cols[i]];
+                            quad[i] = rows[i] * 5 + cols[i];
                         }
-                        if (!quad[0] || !quad[1] || !quad[2] || !quad[3]) {
+                        if (!pose.valid[quad[0]] || !pose.valid[quad[1]] || !pose.valid[quad[2]] ||
+                            !pose.valid[quad[3]]) {
                             continue;
                         }
                         const int triangles[2][3]{{0, 2, 1}, {1, 2, 3}};
                         for (const auto& tri : triangles) {
-                            const std::array<btVector3, 3> surface{quad[tri[0]]->m_rig.getWorldTransform().getOrigin(),
-                                                                   quad[tri[1]]->m_rig.getWorldTransform().getOrigin(),
-                                                                   quad[tri[2]]->m_rig.getWorldTransform().getOrigin()};
+                            const std::array<btVector3, 3> surface{pose.position[quad[tri[0]]],
+                                                                   pose.position[quad[tri[1]]],
+                                                                   pose.position[quad[tri[2]]]};
                             float distance;
                             btVector3 weights;
                             if (!BannerArrowClothHit(origin, delta, surface,
@@ -223,7 +242,8 @@ namespace hdt {
                             }
                             best = distance;
                             for (int i = 0; i < 3; ++i) {
-                                hitBones[i] = quad[tri[i]];
+                                hitPoints[i] = pose.position[quad[tri[i]]];
+                                hitIndex[i] = static_cast<uint8_t>(quad[tri[i]]);
                                 hitWeights[i] = weights[i];
                             }
                         }
@@ -232,10 +252,9 @@ namespace hdt {
                 unsigned ropeSegment = 88;
                 float ropeAlong = 0;
                 for (unsigned i = 75; i < 87; ++i) {
-                    if (cachedBones[i] && cachedBones[i + 1]) {
+                    if (pose.valid[i] && pose.valid[i + 1]) {
                         float at, along;
-                        if (BannerRopeHit(origin, delta, cachedBones[i]->m_rig.getWorldTransform().getOrigin(),
-                                          cachedBones[i + 1]->m_rig.getWorldTransform().getOrigin(),
+                        if (BannerRopeHit(origin, delta, pose.position[i], pose.position[i + 1],
                                           std::max(1.f, 2.f * m_bannerRoot->world.scale), at, along) &&
                             at < best) {
                             best = at;
@@ -245,20 +264,11 @@ namespace hdt {
                     }
                 }
                 if (ropeSegment < 87 && !shaftOnly) {
-                    auto& a = cachedBones[ropeSegment]->m_rig;
-                    auto& b = cachedBones[ropeSegment + 1]->m_rig;
-                    const auto weights = BannerRopeImpactWeights(ropeAlong, !a.isStaticOrKinematicObject(),
-                                                                 !b.isStaticOrKinematicObject());
-                    const float impulse = BannerArrowImpactMagnitude(convertNi(velocity).length());
-                    for (unsigned j = 0; j < 2; ++j) {
-                        auto& rig = cachedBones[ropeSegment + j]->m_rig;
-                        if (weights[j] <= 0 || rig.isStaticOrKinematicObject()) {
-                            continue;
-                        }
-                        const auto kick =
-                            BannerMagicKick(rig.getLinearVelocity(), delta, impulse * rig.getInvMass(), weights[j]);
-                        rig.activate(true);
-                        rig.applyCentralImpulse(kick / rig.getInvMass());
+                    if (!shaftOnly && (!pose.fixed[ropeSegment] || !pose.fixed[ropeSegment + 1])) {
+                        const auto pa = pose.position[ropeSegment], pb = pose.position[ropeSegment + 1];
+                        QueueBannerPush(m_bannerSystem, pa.lerp(pb, ropeAlong), delta,
+                                        std::max(1.f, (pb - pa).length() * 1.5f), 1.f,
+                                        BannerArrowImpactMagnitude(convertNi(velocity).length()));
                     }
                     state.hit = true;
                     state.ropeHit = true;
@@ -268,54 +278,23 @@ namespace hdt {
                     continue;
                 }
                 if (best <= 1 && ropeSegment == 88) {
-                    const auto impulse =
-                        shaftOnly ? btVector3(0, 0, 0)
-                                  : delta.normalized() * BannerArrowImpactMagnitude(convertNi(velocity).length());
                     btVector3 contact(0, 0, 0);
                     for (int i = 0; i < 3; ++i) {
-                        contact += hitBones[i]->m_rig.getWorldTransform().getOrigin() * hitWeights[i];
+                        contact += hitPoints[i] * hitWeights[i];
                     }
-                    std::array<float, 75> patchWeights{};
-                    float totalWeight = 0;
-                    for (size_t i = 0; i < grid.size(); ++i) {
-                        if (!grid[i] || grid[i]->m_rig.isStaticOrKinematicObject()) {
-                            continue;
-                        }
-                        const float radius2 = (grid[i]->m_rig.getWorldTransform().getOrigin() - contact).length2();
-                        if (radius2 >= 120.0f * 120.0f) {
-                            continue;
-                        }
-                        patchWeights[i] = 1 - radius2 / (120.0f * 120.0f);
-                        totalWeight += patchWeights[i];
-                    }
-                    if (totalWeight > 0) {
-                        for (size_t i = 0; i < grid.size(); ++i) {
-                            if (patchWeights[i] > 0) {
-                                grid[i]->m_rig.applyCentralImpulse(impulse * (patchWeights[i] / totalWeight));
-                            }
-                        }
-                    } else {
-                        for (int i = 0; i < 3; ++i) {
-                            if (!hitBones[i]->m_rig.isStaticOrKinematicObject()) {
-                                hitBones[i]->m_rig.applyCentralImpulse(impulse * hitWeights[i]);
-                            }
-                        }
+                    if (!shaftOnly) {
+                        QueueBannerPush(m_bannerSystem, contact, delta, 120.f, 1.f,
+                                        BannerArrowImpactMagnitude(convertNi(velocity).length()));
                     }
                     state.hit = true;
                     state.ageAfterHit = 0;
-                    state.piercedPoint = contact;
                     if (!shaftOnly) {
                         ApplyBannerEnchantmentHit(arrow->GetArrowRuntimeData().enchantItem, m_bannerReference);
                     }
                     state.direction = delta.normalized();
+                    state.piercedPoint = contact;
                     state.weights = btVector3(hitWeights[0], hitWeights[1], hitWeights[2]);
-                    for (size_t j = 0; j < 3; ++j) {
-                        for (size_t k = 0; k < grid.size(); ++k) {
-                            if (grid[k] == hitBones[j]) {
-                                state.piercedBones[j] = static_cast<uint8_t>(k);
-                            }
-                        }
-                    }
+                    state.piercedBones = hitIndex;
                 }
             }
             if (state.hit) {
@@ -388,13 +367,12 @@ namespace hdt {
                                                        convertBt(target - convertNi(model->world.translate))) /
                                              model->world.scale;
                             state.pinTarget = target;
+                            state.pinSurface = bestDistance < std::numeric_limits<float>::max() ? bestSurface : impactPoint;
+                            const auto away = target - state.pinSurface;
+                            state.pinNormal = away.length2() > 0.0001f ? away.normalized() : btVector3(0, 0, 0);
                             state.pinVelocity.setZero();
                             state.pinned = true;
-                            for (auto* bone : grid) {
-                                if (bone && !bone->m_rig.isStaticOrKinematicObject()) {
-                                    bone->m_rig.setLinearVelocity(bone->m_rig.getLinearVelocity() * 0.15f);
-                                }
-                            }
+                            state.dampPending = true;
                         }
                     }
                 }
@@ -419,12 +397,30 @@ namespace hdt {
     }
 
     void BannerRuntime::ApplyBannerArrowPins() {
-        if (m_loading || !RE::UI::GetSingleton() || RE::UI::GetSingleton()->GameIsPaused()) {
+        auto* ui = RE::UI::GetSingleton();
+        if (m_loading || !ui || ui->GameIsPaused()) {
             return;
         }
         for (auto& instance : m_bannerInstances) {
             if (!instance.system) {
                 continue;
+            }
+            for (auto& [id, state] : instance.arrows) {
+                if (!state.dampPending) {
+                    continue;
+                }
+                state.dampPending = false;
+                for (std::size_t i = 0; i < 75; ++i) {
+                    if (!instance.bones[i] || instance.pose.fixed[i]) {
+                        continue;
+                    }
+                    hdt::BodyState body;
+                    if (instance.system->getBodyState(instance.bones[i].id(), body)) {
+                        body.linearVelocity = {body.linearVelocity.x * 0.15f, body.linearVelocity.y * 0.15f,
+                                               body.linearVelocity.z * 0.15f};
+                        instance.system->setBodyState(instance.bones[i].id(), body);
+                    }
+                }
             }
             for (int pass = 0; pass < 3; ++pass) {
                 for (auto& [id, state] : instance.arrows) {
@@ -436,7 +432,7 @@ namespace hdt {
                                                           {state.weights.x(), state.weights.y(), state.weights.z()},
                                                           instance.damageMask)) {
                         state.pinned = false;
-                        state.ageAfterHit = 7;
+                        state.ageAfterHit = 7.f;
                         continue;
                     }
                     const auto arrow = state.projectile.get();
@@ -446,24 +442,42 @@ namespace hdt {
                         state.pinned = false;
                         continue;
                     }
-                    std::array<SkinnedMeshBone*, 3> bones{};
+                    std::array<hdt::BodyState, 3> bodies{};
+                    std::array<std::uint32_t, 3> ids{};
                     std::array<btVector3, 3> positions{}, velocities{};
                     std::array<float, 3> inverseMass{};
                     bool valid = true;
-                    for (size_t i = 0; i < 3; ++i) {
+                    for (std::size_t i = 0; i < 3; ++i) {
                         const auto index = state.piercedBones[i];
-                        if (index >= 75) {
+                        if (index >= 75 || !instance.bones[index]) {
                             valid = false;
                             break;
                         }
-                        bones[i] = instance.bones[index];
-                        if (!bones[i]) {
+                        ids[i] = instance.bones[index].id();
+                        if (!instance.system->getBodyState(ids[i], bodies[i])) {
                             valid = false;
                             break;
                         }
-                        positions[i] = bones[i]->m_rig.getWorldTransform().getOrigin();
-                        velocities[i] = bones[i]->m_rig.getLinearVelocity();
-                        inverseMass[i] = bones[i]->m_rig.getInvMass();
+                        positions[i] = btVector3(bodies[i].position.x, bodies[i].position.y, bodies[i].position.z);
+                        velocities[i] = btVector3(bodies[i].linearVelocity.x, bodies[i].linearVelocity.y,
+                                                  bodies[i].linearVelocity.z);
+                        inverseMass[i] = instance.system->getInverseMass(ids[i]);
+                    }
+                    if (valid && pass == 0) {
+                        btVector3 point(0, 0, 0);
+                        for (std::size_t i = 0; i < 3; ++i) {
+                            point += positions[i] * state.weights[i];
+                        }
+                        if ((state.pinTarget - point).length() > 8.0f) {
+                            state.pinStrain += std::clamp(RE::GetSecondsSinceLastFrame(), 0.f, 0.1f);
+                        } else {
+                            state.pinStrain = 0;
+                        }
+                        if (state.pinStrain > 0.4f) {
+                            state.pinned = false;
+                            state.ageAfterHit = 7.0f;
+                            continue;
+                        }
                     }
                     if (!valid || !ResolveBannerArrowPin(positions, velocities, inverseMass, state.weights,
                                                          state.pinTarget, state.pinVelocity)) {
@@ -471,15 +485,47 @@ namespace hdt {
                         state.ageAfterHit = 7.0f;
                         continue;
                     }
-                    for (size_t i = 0; i < 3; ++i) {
-                        auto& rig = bones[i]->m_rig;
-                        auto transform = rig.getWorldTransform();
-                        transform.setOrigin(positions[i]);
-                        rig.setWorldTransform(transform);
-                        rig.setInterpolationWorldTransform(transform);
-                        rig.setLinearVelocity(velocities[i]);
-                        rig.setInterpolationLinearVelocity(velocities[i]);
+                    if (state.pinNormal.length2() > 0.5f) {
+                        for (std::size_t i = 0; i < 3; ++i) {
+                            const float depth = state.pinNormal.dot(positions[i] - state.pinSurface) - 0.5f;
+                            if (depth < 0.f) {
+                                positions[i] -= state.pinNormal * depth;
+                                velocities[i] -= state.pinNormal * std::min(0.f, state.pinNormal.dot(velocities[i]));
+                            }
+                        }
+                    }
+                    for (std::size_t i = 0; i < 3; ++i) {
+                        bodies[i].position = BP::ToVec3(positions[i]);
+                        bodies[i].linearVelocity = BP::ToVec3(velocities[i]);
+                        instance.system->setBodyState(ids[i], bodies[i]);
                         instance.previousPositions[state.piercedBones[i]] = positions[i];
+                    }
+                    if (pass == 2 && state.pinNormal.length2() > 0.5f) {
+                        for (std::size_t index = 0; index < 75; ++index) {
+                            if (!instance.bones[index] || instance.pose.fixed[index] ||
+                                index == state.piercedBones[0] || index == state.piercedBones[1] ||
+                                index == state.piercedBones[2]) {
+                                continue;
+                            }
+                            hdt::BodyState body;
+                            if (!instance.system->getBodyState(instance.bones[index].id(), body)) {
+                                continue;
+                            }
+                            const btVector3 position(body.position.x, body.position.y, body.position.z);
+                            const auto offset = position - state.pinSurface;
+                            const float depth = state.pinNormal.dot(offset) - 0.5f;
+                            if (offset.length2() > 64.f * 64.f || depth >= 0.f || depth < -48.f) {
+                                continue;
+                            }
+                            const auto moved = position - state.pinNormal * depth;
+                            body.position = BP::ToVec3(moved);
+                            const btVector3 velocity(body.linearVelocity.x, body.linearVelocity.y,
+                                                     body.linearVelocity.z);
+                            body.linearVelocity = BP::ToVec3(
+                                velocity - state.pinNormal * std::min(0.f, state.pinNormal.dot(velocity)));
+                            instance.system->setBodyState(instance.bones[index].id(), body);
+                            instance.previousPositions[index] = moved;
+                        }
                     }
                 }
             }
@@ -627,7 +673,7 @@ namespace hdt {
             m_hazardScanAge = .5f;
             return;
         }
-        if (!ui || ui->GameIsPaused()) {
+        if (!ui || ui->GameIsPaused() || m_stepIdle) {
             return;
         }
         auto* manager = RE::Projectile::Manager::GetSingleton();
@@ -641,19 +687,7 @@ namespace hdt {
         for (auto& [id, state] : m_bannerDamage) {
             state.magicDamageCooldown = std::max(0.f, state.magicDamageCooldown - dt);
         }
-        std::vector<RE::ProjectileHandle> handles;
-        {
-            RE::BSSpinLockGuard guard(manager->projectileLock);
-            for (auto h : manager->limited) {
-                handles.push_back(h);
-            }
-            for (auto h : manager->unlimited) {
-                handles.push_back(h);
-            }
-            for (auto h : manager->pending) {
-                handles.push_back(h);
-            }
-        }
+        const auto& handles = m_projectiles;
 
         struct Effect {
             RE::FormID id;
@@ -662,7 +696,6 @@ namespace hdt {
             float radius, speed, magnitude;
             bool continuous, blast, damage, heat, devastating;
             bool vortex = false;
-            float age = 0;
         };
 
         std::vector<Effect> effects;
@@ -794,12 +827,15 @@ namespace hdt {
         if (m_hazardScanAge >= .5f) {
             m_hazardScanAge = 0;
             m_areaHazards.clear();
-            if (auto* tes = RE::TES::GetSingleton()) {
-                tes->ForEachReference([&](RE::TESObjectREFR* ref) {
-                    if (ref && ref->As<RE::Hazard>() && m_areaHazards.size() < 64) {
+            auto* tes = RE::TES::GetSingleton();
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            if (tes && player) {
+                tes->ForEachReferenceInRange(player, kBannerActivationRadius, [&](RE::TESObjectREFR* ref) {
+                    if (ref && ref->As<RE::Hazard>()) {
                         m_areaHazards.push_back(ref->GetHandle());
                     }
-                    return RE::BSContainer::ForEachResult::kContinue;
+                    return m_areaHazards.size() >= 64 ? RE::BSContainer::ForEachResult::kStop
+                                                      : RE::BSContainer::ForEachResult::kContinue;
                 });
             }
         }
@@ -844,8 +880,7 @@ namespace hdt {
                                false,
                                false,
                                false,
-                               true,
-                               runtime.age});
+                               true});
         }
         std::vector<std::pair<RE::ObjectRefHandle, RE::FormID>> areaCasts;
         {
@@ -902,14 +937,14 @@ namespace hdt {
         if (!effects.empty()) {
             for (auto& instance : m_bannerInstances) {
                 auto ref = instance.reference.get();
-                if (!ref || !instance.system || !instance.root) {
+                if (!ref || !instance.system || !instance.root || !instance.pose.captured) {
                     continue;
                 }
                 auto* world = ref->GetParentCell() ? ref->GetParentCell()->GetbhkWorld() : nullptr;
                 if (!world) {
                     continue;
                 }
-                std::array<SkinnedMeshBone*, 88> bones{};
+                std::array<BP::Bone, 88> bones{};
                 std::array<btVector3, 88> positions{};
                 btVector3 center(0, 0, 0);
                 const unsigned gridStep = BannerGridStep(instance.bones);
@@ -919,12 +954,12 @@ namespace hdt {
                     if (!bones[i]) {
                         continue;
                     }
-                    positions[i] = bones[i]->m_rig.getWorldTransform().getOrigin();
+                    positions[i] = instance.pose.position[i];
                     center += positions[i] / float(boneCount);
                 }
                 for (unsigned i = 75; i < 88; ++i) {
                     if ((bones[i] = instance.bones[i])) {
-                        positions[i] = bones[i]->m_rig.getWorldTransform().getOrigin();
+                        positions[i] = instance.pose.position[i];
                     }
                 }
                 float extent = 0;
@@ -1048,53 +1083,41 @@ namespace hdt {
                             }
                         }
                     }
-                    bool applied = false;
                     const float spread =
                         effect.blast ? effect.radius : std::max(120.f * instance.root->world.scale, effect.radius);
                     const float budget = effect.speed * BannerWindScaleFactor(instance.root->world.scale);
-                    std::array<float, 88> weights{};
-                    float totalWeight = 0;
-                    for (unsigned i = 5; i < 88; ++i) {
-                        if (bones[i] && !bones[i]->m_rig.isStaticOrKinematicObject()) {
-                            weights[i] = BannerMagicFalloff(
-                                (positions[i] - (effect.blast ? effect.from : contact)).length(), spread);
-                            totalWeight += weights[i];
-                        }
+                    bool influenced = false;
+                    for (unsigned i = 5; i < 88 && !influenced; ++i) {
+                        influenced = bones[i] && !instance.pose.fixed[i] &&
+                                     BannerMagicFalloff((positions[i] - (effect.blast ? effect.from : contact)).length(),
+                                                        spread) > .000001f;
                     }
-                    if (totalWeight <= .000001f) {
+                    if (!influenced) {
                         continue;
                     }
-                    for (unsigned i = 5; i < 88; ++i) {
-                        if (!bones[i]) {
-                            continue;
-                        }
-                        auto& rig = bones[i]->m_rig;
-                        if (rig.isStaticOrKinematicObject()) {
-                            continue;
-                        }
-                        const float weight = weights[i] / totalWeight;
-                        auto direction = effect.blast ? positions[i] - effect.from : effect.direction;
-                        float pulse = 1.f;
-                        if (effect.vortex) {
-                            const float phase = effect.age * 4.0840704f - float(i < 75 ? i / 5 : 14) * .32f +
-                                                float(effect.id & 255) * .0245437f;
-                            pulse = .5f + .5f * std::sin(phase);
-                            const float radial = .2f * std::sin(phase * .73f);
-                            const float lift = .15f + .25f * std::sin(phase + .8f);
-                            direction = btVector3(
-                                -direction.y() + direction.x() * radial, direction.x() + direction.y() * radial,
-                                std::sqrt(direction.x() * direction.x() + direction.y() * direction.y()) * lift);
-                        }
-                        const auto kick = BannerMagicKick(rig.getLinearVelocity(), direction,
-                                                          budget * pulse * rig.getInvMass(), weight);
-                        if (kick.length2() > .000001f) {
-                            rig.activate(true);
-                            rig.applyCentralImpulse(kick / rig.getInvMass());
-
-                            applied = true;
-                        }
+                    if (effect.vortex) {
+                        hdt::ForceField field;
+                        field.shape = hdt::ForceFieldShape::Vortex;
+                        field.center = BP::ToVec3(effect.from);
+                        field.axis = {0, 0, 1};
+                        field.radius = spread;
+                        field.impulse = budget * .5f;
+                        field.maxSpeedDelta = 6000.f;
+                        field.maxSpeedAlongPush = 8000.f;
+                        m_pendingFields.emplace_back(instance.system, field);
+                    } else if (effect.blast) {
+                        hdt::ForceField field;
+                        field.shape = hdt::ForceFieldShape::Radial;
+                        field.center = BP::ToVec3(effect.from);
+                        field.radius = spread;
+                        field.impulse = budget;
+                        field.maxSpeedDelta = 6000.f;
+                        field.maxSpeedAlongPush = 8000.f;
+                        m_pendingFields.emplace_back(instance.system, field);
+                    } else {
+                        QueueBannerPush(instance.system, contact, effect.direction, spread, 2.f, budget);
                     }
-                    if (applied && !effect.continuous) {
+                    if (!effect.continuous) {
                         pushed.insert(ref->GetFormID());
                     }
                 }
