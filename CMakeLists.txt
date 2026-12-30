@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(BannerPhysics VERSION 1.1.0 LANGUAGES C CXX)
+project(BannerPhysics VERSION 1.3.0 LANGUAGES C CXX)
 
 if(NOT DEFINED OUTPUT_FOLDER)
     if(DEFINED ENV{SKYRIM_FOLDER} AND IS_DIRECTORY "$ENV{SKYRIM_FOLDER}/Data")
@@ -12,24 +12,15 @@ if(NOT DEFINED OUTPUT_FOLDER)
     endif()
 endif()
 
-set(COMMONLIBSSE_NG_ROOT "" CACHE PATH "Path to CommonLibSSE-NG")
+set(COMMONLIBSSE_NG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/lib/commonlibsse-ng" CACHE PATH "Path to CommonLibSSE-NG (submodule by default)")
 set(COMMONLIB_LIBRARY "" CACHE FILEPATH "Optional matching prebuilt CommonLibSSE library")
-set(MINHOOK_ROOT "" CACHE PATH "Path to MinHook")
 
 if(NOT COMMONLIBSSE_NG_ROOT AND DEFINED ENV{COMMONLIBSSE_NG_ROOT})
     set(COMMONLIBSSE_NG_ROOT "$ENV{COMMONLIBSSE_NG_ROOT}")
 endif()
 
-if(NOT MINHOOK_ROOT AND DEFINED ENV{MINHOOK_ROOT})
-    set(MINHOOK_ROOT "$ENV{MINHOOK_ROOT}")
-endif()
-
 if(NOT EXISTS "${COMMONLIBSSE_NG_ROOT}/CMakeLists.txt")
-    message(FATAL_ERROR "Set COMMONLIBSSE_NG_ROOT to your CommonLibSSE-NG directory")
-endif()
-
-if(NOT EXISTS "${MINHOOK_ROOT}/CMakeLists.txt")
-    message(FATAL_ERROR "Set MINHOOK_ROOT to your MinHook directory")
+    message(FATAL_ERROR "Run git submodule update --init --recursive, or set COMMONLIBSSE_NG_ROOT to a CommonLibSSE-NG checkout")
 endif()
 
 find_package(Bullet CONFIG REQUIRED)
@@ -44,7 +35,6 @@ set(ENABLE_SKYRIM_VR ON CACHE BOOL "" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "" FORCE)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-set(FETCHCONTENT_SOURCE_DIR_HDE64 "${MINHOOK_ROOT}" CACHE PATH "MinHook instruction decoder")
 
 if(COMMONLIB_LIBRARY)
     add_library(CommonLibSSE STATIC IMPORTED)
@@ -56,12 +46,11 @@ else()
     )
 endif()
 
-add_subdirectory("${MINHOOK_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/minhook")
-
 set(SOURCES
     src/main.cpp
     src/Utility.cpp
     src/FSMPBridge.cpp
+    src/BannerConfig.cpp
     src/BannerRuntime.cpp
     src/BannerCollision.cpp
     src/BannerForces.cpp
@@ -76,7 +65,7 @@ target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 target_include_directories(${PROJECT_NAME}
     PRIVATE
         src
-        fsmp-abi
+        extern/hdtsmp-api
         "${COMMONLIBSSE_NG_ROOT}/include"
         "${COMMONLIBSSE_NG_ROOT}/extern/openvr/headers"
         "${BULLET_INCLUDE_DIRS}"
@@ -108,16 +97,13 @@ target_link_libraries(${PROJECT_NAME}
         TBB::tbb
         spdlog::spdlog
         Microsoft::DirectXTK
-        minhook
         d3d11
         d3dcompiler
-        bcrypt
         version
-        dbghelp
         dxgi
 )
 
-file(GLOB_RECURSE LOCAL_HEADERS CONFIGURE_DEPENDS src/*.h fsmp-abi/*.h)
+file(GLOB_RECURSE LOCAL_HEADERS CONFIGURE_DEPENDS src/*.h extern/hdtsmp-api/*.h)
 set_source_files_properties(${SOURCES} PROPERTIES OBJECT_DEPENDS "${LOCAL_HEADERS}")
 
 if(OUTPUT_FOLDER)

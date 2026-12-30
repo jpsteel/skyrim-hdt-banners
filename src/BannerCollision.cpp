@@ -1,42 +1,78 @@
 #include "BannerCollision.h"
 #include "BannerRuntime.h"
+#include "PhysicsBone.h"
 
 namespace hdt {
-    void BannerRuntime::CollideBannerWithActors() {
-        if (m_loading || m_bannerInstances.empty() || !RE::UI::GetSingleton() ||
-            RE::UI::GetSingleton()->GameIsPaused()) {
+    namespace {
+        // VR keeps a first and a third person weapon model; the one in the player's hand is the one that swings.
+        const RE::BipedAnim* HeldWeaponBiped(RE::PlayerCharacter* player) {
+            const auto* nodes = player->GetVRNodeData();
+            const RE::BipedAnim* held = nullptr;
+            float gap = -1.0f;
+            for (const bool firstPerson : {false, true}) {
+                const auto* biped = player->GetBiped(firstPerson).get();
+                if (!biped || !nodes) {
+                    continue;
+                }
+                for (const auto& part : biped->objects) {
+                    const auto* weapon = part.item ? part.item->As<RE::TESObjectWEAP>() : nullptr;
+                    if (!weapon || !weapon->IsMelee() || !part.partClone || part.partClone->GetAppCulled()) {
+                        continue;
+                    }
+                    for (const auto& hand : {nodes->LeftMeleeWeaponOffsetNode, nodes->RightMeleeWeaponOffsetNode}) {
+                        if (!hand) {
+                            continue;
+                        }
+                        const float distance =
+                            part.partClone->world.translate.GetDistance(hand->world.translate);
+                        if (gap < 0 || distance < gap) {
+                            gap = distance;
+                            held = biped;
+                        }
+                    }
+                }
+            }
+            return held ? held : player->GetCurrentBiped().get();
+        }
+
+        BannerActorCapsule BannerLocalCapsule(const BannerActorCapsule& capsule, const RE::NiTransform& root) {
+            const auto inverse = root.rotate.Transpose();
+            const auto origin = convertNi(root.translate);
+            return {convertNi(inverse * convertBt(capsule.a - origin)),
+                    convertNi(inverse * convertBt(capsule.b - origin)), capsule.radius};
+        }
+    }
+
+    void BannerRuntime::DetectBannerActorHits() {
+        if (m_loading || m_bannerInstances.empty()) {
+            ClearActorCaches();
+            return;
+        }
+        if (!RE::UI::GetSingleton() || RE::UI::GetSingleton()->GameIsPaused()) {
             return;
         }
         auto* player = RE::PlayerCharacter::GetSingleton();
         if (!player) {
             return;
         }
-        static std::vector<RE::ObjectRefHandle> actors;
-        static std::unordered_map<RE::FormID, std::vector<BannerActorShape>> previous;
-
-        struct PoseNames {
-            RE::NiPointer<RE::NiAVObject> root;
-            std::array<RE::NiPointer<RE::NiAVObject>, 24> nodes;
-            std::vector<RE::NiPointer<RE::NiAVObject>> headgear;
-            unsigned generation = 0;
-        };
-
-        static std::unordered_map<RE::FormID, PoseNames> poseNames;
-        static unsigned poseGeneration = 1;
-        static float scan = 0;
+        auto& actors = m_hitActors;
+        auto& previous = m_hitPrevious;
+        auto& poseNames = m_poseNames;
+        auto& poseGeneration = m_poseGeneration;
         const float dt = std::clamp(RE::GetSecondsSinceLastFrame(), 0.001f, 0.25f);
-        scan -= dt;
-        if (scan <= 0) {
+        m_hitScan -= dt;
+        if (m_hitScan <= 0) {
             actors.clear();
-            scan = 0.25f;
+            m_hitScan = 0.25f;
             ++poseGeneration;
-            RE::TES::GetSingleton()->ForEachReferenceInRange(
-                player, kBannerActivationRadius, [&](RE::TESObjectREFR* ref) {
+            if (auto* tes = RE::TES::GetSingleton()) {
+                tes->ForEachReferenceInRange(player, kBannerActivationRadius, [&](RE::TESObjectREFR* ref) {
                     if (ref->As<RE::Actor>() && ref->Get3D2() && !ref->IsDisabled()) {
                         actors.push_back(ref->GetHandle());
                     }
                     return RE::BSContainer::ForEachResult::kContinue;
                 });
+            }
             if (std::none_of(actors.begin(), actors.end(), [&](const auto& handle) {
                     return handle.get().get() == player;
                 })) {
@@ -62,7 +98,7 @@ namespace hdt {
                                            {"NPC L Calf [LClf]", "NPC L Foot [Lft ]", 5},
                                            {"NPC R Thigh [RThg]", "NPC R Calf [RClf]", 7},
                                            {"NPC R Calf [RClf]", "NPC R Foot [Rft ]", 5}};
-        std::unordered_map<RE::FormID, std::vector<BannerActorShape>> next;
+        std::unordered_map<RE::FormID, std::vector<BannerActorShape>> next, colliders;
         for (const auto& handle : actors) {
             const auto ref = handle.get();
             if (!ref || ref->IsDisabled()) {
@@ -131,13 +167,13 @@ namespace hdt {
                     }
                 }
                 capsules.push_back({contact, reinterpret_cast<std::uintptr_t>(a)});
+                BannerAttachCapsuleNode(capsules.back(), a, false);
             }
             const size_t bodyCapsuleCount = capsules.size();
             if (auto* actor = ref->As<RE::Actor>();
                 actor && actor->AsActorState()->GetWeaponState() == RE::WEAPON_STATE::kDrawn) {
-                const bool firstPerson = actor == player && RE::PlayerCamera::GetSingleton() &&
-                                         RE::PlayerCamera::GetSingleton()->IsInFirstPerson();
-                const auto& biped = actor->GetBiped(firstPerson);
+                const bool vrPlayer = REL::Module::IsVR() && actor == player;
+                const auto* biped = vrPlayer ? HeldWeaponBiped(player) : actor->GetCurrentBiped().get();
                 if (biped) {
                     auto* left = actor->GetEquippedObject(true);
                     auto* right = actor->GetEquippedObject(false);
@@ -174,6 +210,7 @@ namespace hdt {
                                 enchantment = nullptr;
                             }
                             capsules.push_back({capsule, identity, enchantment});
+                            BannerAttachCapsuleNode(capsules.back(), model, true);
                         }
                     }
                 }
@@ -183,10 +220,29 @@ namespace hdt {
             }
             const auto old = previous.find(ref->GetFormID());
             const auto* attacker = ref->As<RE::Actor>();
-            const bool attacking = attacker && attacker->IsAttacking();
             auto& attackCycle = m_bannerAttackCycles[ref->GetFormID()];
+            // Swinging a VR controller does not set the attack state.
+            if (REL::Module::IsVR() && attacker == player) {
+                float speed = 0;
+                if (old != previous.end() && attackCycle.hasRoot) {
+                    for (size_t i = bodyCapsuleCount; i < std::min(capsules.size(), old->second.size()); ++i) {
+                        if (BannerActorCanSweep(old->second[i], capsules[i])) {
+                            const auto &before = old->second[i].capsule, &current = capsules[i].capsule;
+                            speed = std::max(speed, BannerSwingSpeed(before, current,
+                                                                     BannerLocalCapsule(before, attackCycle.root),
+                                                                     BannerLocalCapsule(current, root->world), dt));
+                        }
+                    }
+                }
+                attackCycle.root = root->world;
+                attackCycle.hasRoot = true;
+                if (attackCycle.swing.update(speed, dt)) {
+                    ++attackCycle.serial;
+                }
+            }
+            const bool attacking = attacker && (attacker->IsAttacking() || attackCycle.swing.active);
             const auto attackState = attacker ? attacker->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
-            if (attacking && (!attackCycle.attacking ||
+            if (attacking && !attackCycle.swing.active && (!attackCycle.attacking ||
                               (attackState == RE::ATTACK_STATE_ENUM::kDraw && attackCycle.state != attackState) ||
                               (attackState == RE::ATTACK_STATE_ENUM::kSwing && attackCycle.state != attackState &&
                                attackCycle.state != RE::ATTACK_STATE_ENUM::kDraw))) {
@@ -194,6 +250,8 @@ namespace hdt {
             }
             attackCycle.state = attackState;
             attackCycle.attacking = attacking;
+            bool nearBanner = false;
+            const bool sweepWeapons = BP::Settings::bEnableDegradation && attacking && capsules.size() > bodyCapsuleCount;
             BannerBounds actorBounds;
             for (const auto& shape : capsules) {
                 actorBounds.include(shape.capsule.a, shape.capsule.radius);
@@ -208,27 +266,37 @@ namespace hdt {
             for (auto& banner : m_bannerInstances) {
                 const unsigned gridStep = BannerGridStep(banner.bones);
                 const auto owner = banner.reference.get();
-                if (!owner) {
+                if (!owner || !banner.pose.captured) {
                     continue;
                 }
                 const auto delta = owner->GetPosition() - ref->GetPosition();
                 if (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z > 600.0f * 600.0f) {
                     continue;
                 }
-                std::array<SkinnedMeshBone*, 88> bones{};
-                std::array<btVector3, 88> positions{}, starts{}, velocities{};
+                nearBanner = true;
+                if (!sweepWeapons) {
+                    for (size_t index = 0; index < banner.bones.size(); ++index) {
+                        if (banner.bones[index]) {
+                            banner.previousPositions[index] = banner.pose.position[index];
+                        }
+                    }
+                    banner.worldContactInitialized = true;
+                    continue;
+                }
+                std::array<BP::Bone, 88> bones{};
+                std::array<btVector3, 88> positions{}, starts{};
                 for (size_t index = 0; index < bones.size(); ++index) {
                     bones[index] = banner.bones[index];
                     if (!bones[index]) {
                         continue;
                     }
-                    positions[index] = bones[index]->m_rig.getWorldTransform().getOrigin();
+                    positions[index] = banner.pose.position[index];
                     starts[index] = banner.worldContactInitialized ? banner.previousPositions[index] : positions[index];
                     if ((positions[index] - starts[index]).length2() > 2048.0f * 2048.0f) {
                         starts[index] = positions[index];
                     }
-                    velocities[index] = bones[index]->m_rig.getLinearVelocity();
                 }
+                const auto observed = positions;
                 BannerBounds clothBounds;
                 for (size_t index = 0; index < bones.size(); ++index) {
                     if (bones[index]) {
@@ -240,111 +308,94 @@ namespace hdt {
                 if (!clothBounds.overlaps(actorBounds)) {
                     continue;
                 }
-                auto resolve = [&](const std::array<size_t, 3>& indices, const BannerActorCapsule& before,
-                                   const BannerActorCapsule& current, float elapsed, bool releaseSlidingContact,
-                                   RE::EnchantmentItem* enchantment) {
+                auto detect = [&](const std::array<size_t, 3>& indices, const BannerActorCapsule& before,
+                                  const BannerActorCapsule& current, float elapsed, RE::EnchantmentItem* enchantment) {
                     if (!bones[indices[0]] || !bones[indices[1]] || !bones[indices[2]]) {
                         return;
                     }
                     const std::array<btVector3, 3> start{starts[indices[0]], starts[indices[1]], starts[indices[2]]};
-                    const std::array<btVector3, 3> original{positions[indices[0]], positions[indices[1]],
-                                                            positions[indices[2]]};
-                    auto end = original;
-                    const std::array<btVector3, 3> originalVelocities{velocities[indices[0]], velocities[indices[1]],
-                                                                      velocities[indices[2]]};
-                    auto speed = originalVelocities;
-                    const std::array<float, 3> inverseMass{bones[indices[0]]->m_rig.getInvMass(),
-                                                           bones[indices[1]]->m_rig.getInvMass(),
-                                                           bones[indices[2]]->m_rig.getInvMass()};
-                    btVector3 weights(0, 0, 0);
+                    const std::array<btVector3, 3> end{positions[indices[0]], positions[indices[1]],
+                                                       positions[indices[2]]};
                     const std::array<uint8_t, 3> ids{static_cast<uint8_t>(indices[0]), static_cast<uint8_t>(indices[1]),
                                                      static_cast<uint8_t>(indices[2])};
-                    if (ResolveBannerActorTriangle(before, current, start, end, speed, inverseMass, elapsed,
-                                                   releaseSlidingContact, &weights)) {
-                        if (banner.damageApplied &&
-                            !BannerDamageTrianglePointPresent(ids, {weights.x(), weights.y(), weights.z()},
-                                                              banner.damageMask)) {
-                            return;
-                        }
-                        for (size_t j = 0; j < 3; ++j) {
-                            positions[indices[j]] += end[j] - original[j];
-                            velocities[indices[j]] += speed[j] - originalVelocities[j];
-                        }
-                        if (BP::Settings::bEnableDegradation && !releaseSlidingContact && attacking &&
-                            std::max((current.a - before.a).length2(), (current.b - before.b).length2()) >
-                                625.0f * elapsed * elapsed) {
-                            auto* eligible = FindBannerStringData(banner.root.get(), "BP_BannerDamageShapes");
-                            if (eligible && eligible->value && *eligible->value) {
-                                auto* cell = owner->GetParentCell();
-                                auto& state = m_bannerDamage[owner->GetFormID()];
-                                state.reference = banner.reference;
-                                state.cell = cell ? cell->GetFormID() : 0;
-                                if (state.coverage[0].empty()) {
-                                    for (int stage = 1; stage <= 4; ++stage) {
-                                        const auto name = "BP_BannerDamageMask" + std::to_string(stage);
-                                        if (auto* mask = FindBannerStringData(banner.root.get(), name.c_str());
-                                            mask && mask->value) {
-                                            state.coverage[stage - 1] = mask->value;
-                                        }
+                    BannerSweptActorContact contact;
+                    if (!SweepBannerActorTriangle(before, current, start, end, contact)) {
+                        return;
+                    }
+                    if (banner.damageApplied &&
+                        !BannerDamageTrianglePointPresent(
+                            ids, {contact.weights.x(), contact.weights.y(), contact.weights.z()}, banner.damageMask)) {
+                        return;
+                    }
+                    if (std::max((current.a - before.a).length2(), (current.b - before.b).length2()) >
+                        625.0f * elapsed * elapsed) {
+                        auto* eligible = FindBannerStringData(banner.root.get(), "BP_BannerDamageShapes");
+                        if (eligible && eligible->value && *eligible->value) {
+                            auto* cell = owner->GetParentCell();
+                            auto& state = m_bannerDamage[owner->GetFormID()];
+                            state.reference = banner.reference;
+                            state.cell = cell ? cell->GetFormID() : 0;
+                            if (state.coverage[0].empty()) {
+                                for (int stage = 1; stage <= 4; ++stage) {
+                                    const auto name = "BP_BannerDamageMask" + std::to_string(stage);
+                                    if (auto* mask = FindBannerStringData(banner.root.get(), name.c_str());
+                                        mask && mask->value) {
+                                        state.coverage[stage - 1] = mask->value;
                                     }
                                 }
-                                const bool freshHit =
-                                    state.lastHitActor != ref->GetFormID() || state.lastHitSwing != attackCycle.serial;
-                                RegisterBannerWeaponHit(state.hits, state.lastHitActor, state.lastHitSwing,
-                                                        ref->GetFormID(), attackCycle.serial);
-                                if (freshHit) {
-                                    state.lastHitActor = ref->GetFormID();
-                                    state.lastHitSwing = attackCycle.serial;
-                                    if (indices[0] < 75) {
-                                        ApplyBannerEnchantmentHit(enchantment, banner.reference);
-                                    }
+                            }
+                            const bool freshHit =
+                                state.lastHitActor != ref->GetFormID() || state.lastHitSwing != attackCycle.serial;
+                            RegisterBannerWeaponHit(state.hits, state.lastHitActor, state.lastHitSwing,
+                                                    ref->GetFormID(), attackCycle.serial);
+                            if (freshHit) {
+                                state.lastHitActor = ref->GetFormID();
+                                state.lastHitSwing = attackCycle.serial;
+                                if (indices[0] < 75) {
+                                    ApplyBannerEnchantmentHit(enchantment, banner.reference);
                                 }
                             }
                         }
                     }
                 };
-                for (int pass = 0; pass < 3; ++pass) {
-                    for (size_t i = 0; i < capsules.size(); ++i) {
-                        auto before = capsules[i].capsule;
-                        if (old != previous.end() && i < old->second.size() &&
-                            BannerActorCanSweep(old->second[i], capsules[i])) {
-                            before = old->second[i].capsule;
+                for (size_t i = bodyCapsuleCount; i < capsules.size(); ++i) {
+                    auto before = capsules[i].capsule;
+                    if (old != previous.end() && i < old->second.size() &&
+                        BannerActorCanSweep(old->second[i], capsules[i])) {
+                        before = old->second[i].capsule;
+                    }
+                    if (std::max((capsules[i].capsule.a - before.a).length2(),
+                                 (capsules[i].capsule.b - before.b).length2()) <= 625.0f * dt * dt) {
+                        continue;
+                    }
+                    for (size_t row = 0; row < 14; row += gridStep) {
+                        for (size_t col = 0; col < 4; col += gridStep) {
+                            const size_t a = row * 5 + col, b = a + gridStep, c = a + 5 * gridStep, d = c + gridStep;
+                            detect({a, b, c}, before, capsules[i].capsule, dt, capsules[i].enchantment);
+                            detect({b, d, c}, before, capsules[i].capsule, dt, capsules[i].enchantment);
                         }
-                        for (size_t row = 0; row < 14; row += gridStep) {
-                            for (size_t col = 0; col < 4; col += gridStep) {
-                                const size_t a = row * 5 + col, b = a + gridStep, c = a + 5 * gridStep,
-                                             d = c + gridStep;
-                                resolve({a, b, c}, before, capsules[i].capsule, dt, i < bodyCapsuleCount,
-                                        capsules[i].enchantment);
-                                resolve({b, d, c}, before, capsules[i].capsule, dt, i < bodyCapsuleCount,
-                                        capsules[i].enchantment);
-                            }
+                    }
+                    for (size_t index = 75; index < 88; ++index) {
+                        if (!bones[index] || banner.pose.fixed[index]) {
+                            continue;
                         }
-                        for (size_t index = 75; index < 88; ++index) {
-                            if (!bones[index] || bones[index]->m_rig.isStaticOrKinematicObject()) {
-                                continue;
-                            }
-                            resolve({index, index, index}, before, capsules[i].capsule, dt, i < bodyCapsuleCount,
-                                    capsules[i].enchantment);
-                        }
+                        detect({index, index, index}, before, capsules[i].capsule, dt, capsules[i].enchantment);
                     }
                 }
                 for (size_t index = 0; index < bones.size(); ++index) {
-                    if (!bones[index] || bones[index]->m_rig.isStaticOrKinematicObject()) {
-                        continue;
+                    if (bones[index]) {
+                        banner.previousPositions[index] = observed[index];
                     }
-                    auto& rig = bones[index]->m_rig;
-                    auto transform = rig.getWorldTransform();
-                    transform.setOrigin(positions[index]);
-                    rig.setWorldTransform(transform);
-                    rig.setInterpolationWorldTransform(transform);
-                    rig.setLinearVelocity(velocities[index]);
-                    rig.setInterpolationLinearVelocity(velocities[index]);
                 }
+                banner.worldContactInitialized = true;
+            }
+            if (nearBanner) {
+                colliders.emplace(ref->GetFormID(), capsules);
             }
             next.emplace(ref->GetFormID(), std::move(capsules));
         }
         previous = std::move(next);
+        m_colliderShapes = std::move(colliders);
         for (auto it = poseNames.begin(); it != poseNames.end();) {
             if (!previous.contains(it->first)) {
                 it = poseNames.erase(it);
@@ -359,519 +410,106 @@ namespace hdt {
             }
         }
     }
-}
 
-namespace hdt {
-    void BannerRuntime::HoldBannerAnchors() {
-        for (auto& instance : m_bannerInstances) {
-            for (int column = 0; column < 5; ++column) {
-                auto* base = instance.bones[column];
-                if (!base) {
-                    continue;
-                }
-                auto* bone = static_cast<SkyrimBone*>(base);
-                auto* node = bone->m_node.get();
-                if (!node || !node->parent) {
-                    continue;
-                }
-                node->world = node->parent->world * node->local;
-                bone->m_currentTransform = convertNi(node->world);
-                const auto transform = bone->m_currentTransform.asTransform() * bone->m_localToRig;
-                bone->m_rig.setMassProps(0, {0, 0, 0});
-                bone->m_rig.setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT);
-                bone->m_rig.setWorldTransform(transform);
-                bone->m_rig.setInterpolationWorldTransform(transform);
-                bone->m_rig.clearForces();
-                bone->m_rig.setLinearVelocity({0, 0, 0});
-                bone->m_rig.setAngularVelocity({0, 0, 0});
-                bone->m_rig.setInterpolationLinearVelocity({0, 0, 0});
-                bone->m_rig.setInterpolationAngularVelocity({0, 0, 0});
-                instance.previousPositions[column] = transform.getOrigin();
-                instance.wallSupports[column].active = false;
-            }
-        }
+    void BannerRuntime::ClearActorCaches() {
+        m_hitActors.clear();
+        m_hitPrevious.clear();
+        m_poseNames.clear();
+        m_colliderShapes.clear();
+        m_hitScan = 0;
     }
 
-    void BannerRuntime::StabilizeBannerFabric() {
+    void BannerRuntime::RemoveActorColliders() {
+        if (auto* api = BP::api()) {
+            for (const auto& [id, entries] : m_actorColliders) {
+                for (const auto& entry : entries) {
+                    api->removeCapsuleCollider(entry.handle);
+                }
+            }
+        }
+        m_actorColliders.clear();
+    }
+
+    void BannerRuntime::SyncActorColliders() {
+        auto* api = BP::api();
+        if (!api) {
+            return;
+        }
         if (m_loading || m_bannerInstances.empty()) {
+            RemoveActorColliders();
+            m_colliderShapes.clear();
             return;
         }
-        const auto& fabric = m_fabric;
-        for (int pass = 0; pass < 6; ++pass) {
-            for (size_t i = 0; i < fabric.size(); ++i) {
-                auto* constraint = fabric[pass % 2 ? fabric.size() - 1 - i : i];
-                if (!constraint->isEnabled()) {
-                    continue;
-                }
-                auto& a = constraint->getRigidBodyA();
-                auto& b = constraint->getRigidBodyB();
-                auto pa = a.getWorldTransform().getOrigin(), pb = b.getWorldTransform().getOrigin();
-                auto va = a.getLinearVelocity(), vb = b.getLinearVelocity();
-                if (!LimitBannerFabricLength(pa, pb, va, vb, a.getInvMass(), b.getInvMass(),
-                                             constraint->m_maxDistance * 1.015f)) {
-                    continue;
-                }
-                if (!a.isStaticOrKinematicObject()) {
-                    auto tr = a.getWorldTransform();
-                    tr.setOrigin(pa);
-                    a.setWorldTransform(tr);
-                    a.setInterpolationWorldTransform(tr);
-                    a.setLinearVelocity(va);
-                    a.setInterpolationLinearVelocity(va);
-                }
-                if (!b.isStaticOrKinematicObject()) {
-                    auto tr = b.getWorldTransform();
-                    tr.setOrigin(pb);
-                    b.setWorldTransform(tr);
-                    b.setInterpolationWorldTransform(tr);
-                    b.setLinearVelocity(vb);
-                    b.setInterpolationLinearVelocity(vb);
-                }
-            }
-        }
-    }
-
-    void BannerRuntime::CollideBannerFaces(BannerInstance& instance, RE::bhkWorld* world,
-                                           const std::array<btVector3, 88>& starts, int& queryBudget) {
-        const unsigned gridStep = BannerGridStep(instance.bones);
-        const unsigned faceCount = 112 / (gridStep * gridStep);
-        const unsigned firstFace = 16 / (gridStep * gridStep);
-        std::array<SkinnedMeshBone*, 75> bones{};
-        std::array<btVector3, 75> positions{}, velocities{};
-        for (size_t i = 0; i < 75; ++i) {
-            bones[i] = instance.bones[i];
-            if (!bones[i]) {
-                continue;
-            }
-            positions[i] = bones[i]->m_rig.getWorldTransform().getOrigin();
-            velocities[i] = bones[i]->m_rig.getLinearVelocity();
-        }
-        const float scale = instance.root->world.scale, margin = std::max(.25f, .75f * scale);
-        const float dt = std::clamp(RE::GetSecondsSinceLastFrame(), 0.f, .1f);
-        auto indices = [gridStep](unsigned face) {
-            return BannerGridFace(face, gridStep);
+        auto distinct = [](const btVector3& x, const btVector3& y, float tolerance) {
+            return (x - y).length2() > tolerance * tolerance;
         };
-        auto present = [&](const auto& ids, const auto& weights) {
-            return !instance.damageApplied ||
-                   BannerDamageTrianglePointPresent({uint8_t(ids[0]), uint8_t(ids[1]), uint8_t(ids[2])},
-                                                    {weights.x(), weights.y(), weights.z()}, instance.damageMask);
-        };
-        auto resolve = [&](unsigned face) {
-            auto& support = instance.faceSupports[face];
-            const auto ids = indices(face);
-            if (!present(ids, support.weights)) {
-                support.wall.active = false;
-                return;
+        std::vector<std::pair<float, RE::FormID>> order;
+        const auto* player = RE::PlayerCharacter::GetSingleton();
+        const auto here = player ? convertNi(player->GetPosition()) : btVector3(0, 0, 0);
+        for (const auto& [id, shapes] : m_colliderShapes) {
+            float distance = std::numeric_limits<float>::max();
+            for (const auto& shape : shapes) {
+                distance = std::min(distance, (shape.capsule.a - here).length2());
             }
-            std::array<btVector3, 3> p{positions[ids[0]], positions[ids[1]], positions[ids[2]]},
-                v{velocities[ids[0]], velocities[ids[1]], velocities[ids[2]]};
-            const std::array<float, 3> mass{bones[ids[0]]->m_rig.getInvMass(), bones[ids[1]]->m_rig.getInvMass(),
-                                            bones[ids[2]]->m_rig.getInvMass()};
-            btVector3 point(0, 0, 0);
-            for (int i = 0; i < 3; ++i) {
-                point += p[i] * support.weights[i];
-            }
-            if (!BannerWallSupportValid(point, support.wall, margin, scale)) {
-                support.wall.active = false;
-                return;
-            }
-            if (ResolveBannerFacePlane(p, v, mass, support.weights, support.wall.point, support.wall.normal, margin)) {
-                for (int i = 0; i < 3; ++i) {
-                    if (BannerFaceConflictsWithNode(positions[ids[i]], p[i], support.wall.normal,
-                                                    instance.wallSupports[ids[i]], margin, scale)) {
-                        support.wall.active = false;
-                        return;
-                    }
-                }
-                for (int i = 0; i < 3; ++i) {
-                    positions[ids[i]] = p[i];
-                    velocities[ids[i]] = v[i];
-                }
-            }
-        };
-        for (unsigned face = firstFace; face < faceCount; ++face) {
-            auto& support = instance.faceSupports[face];
-            support.wall.age += dt;
-            if (support.wall.active) {
-                resolve(face);
-            }
+            order.emplace_back(id == 0x14 ? -1.f : distance, id);
         }
-        const btVector3 samples[]{{1.f / 3, 1.f / 3, 1.f / 3}, {.5f, .5f, 0}, {0, .5f, .5f}, {.5f, 0, .5f}};
-        int queries = 0;
-        const unsigned begin = instance.faceProbeCursor;
-        for (unsigned scan = 0; scan < faceCount && queries < 48 && queryBudget > 0; ++scan) {
-            const unsigned sequence = begin + scan, face = sequence % faceCount;
-            instance.faceProbeCursor = sequence + 1;
-            if (face < firstFace) {
-                continue;
-            }
-            auto& support = instance.faceSupports[face];
-            const auto ids = indices(face);
-            if (support.wall.active && support.wall.age < (.20f + .10f * float((face * 37) % 101) / 100.f)) {
-                continue;
-            }
-            auto weights = support.wall.active ? support.weights : samples[(sequence / faceCount) % 4];
-            if (!present(ids, weights)) {
-                continue;
-            }
-            btVector3 point(0, 0, 0), before(0, 0, 0);
-            float inverse = 0;
-            for (int i = 0; i < 3; ++i) {
-                point += positions[ids[i]] * weights[i];
-                before += starts[ids[i]] * weights[i];
-                inverse += bones[ids[i]]->m_rig.getInvMass() * weights[i];
-            }
-            if (inverse <= 0) {
-                continue;
-            }
-            const auto motion = point - before;
-            const bool periodicRecovery = !support.wall.active && BannerFaceRecoveryVisit(sequence, faceCount);
-            btVector3 rayStart, end;
-            bool twoSided = false;
-            if (support.wall.active) {
-                rayStart = point + support.wall.normal * (margin + 1);
-                end = point - support.wall.normal * (margin + 1);
-            } else if (!periodicRecovery && instance.worldContactInitialized && motion.length2() > .0004f &&
-                       motion.length2() < 40000) {
-                rayStart = before;
-                end = point + motion.normalized() * margin;
-            } else {
-                if (!periodicRecovery && support.wall.age < .5f) {
-                    continue;
-                }
-                auto normal = (positions[ids[1]] - positions[ids[0]]).cross(positions[ids[2]] - positions[ids[0]]);
-                if (normal.length2() < .0001f) {
-                    continue;
-                }
-                normal.normalize();
-                const float depth = std::clamp(48.f * scale, 24.f, 160.f);
-                rayStart = point + normal * depth;
-                end = point - normal * depth;
-                twoSided = true;
-            }
-            if (!present(ids, weights)) {
-                continue;
-            }
-            bool found = false;
-            float closest = std::numeric_limits<float>::max();
-            BannerWorldContact best{};
-            auto probe = [&](const btVector3& from, const btVector3& to) {
-                if (queryBudget <= 0 || queries >= 48) {
-                    return;
-                }
-                --queryBudget;
-                ++queries;
-                RE::bhkPickData pick{};
-                pick.rayOutput.Reset();
-                const float hs = RE::bhkWorld::GetWorldScale();
-                pick.rayInput.from = RE::hkVector4(convertBt(from * hs));
-                pick.rayInput.to = RE::hkVector4(convertBt(to * hs));
-                pick.ray = pick.rayInput.to - pick.rayInput.from;
-                pick.rayInput.enableShapeCollectionFilter = true;
-                pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kClutter);
-                if (!BP::PickBannerSolid(world, pick)) {
-                    return;
-                }
-                alignas(16) float values[4];
-                _mm_store_ps(values, pick.rayOutput.normal.quad);
-                const btVector3 normal(values[0], values[1], values[2]);
-                if (!BannerWorldEntryHit(from, to, normal)) {
-                    return;
-                }
-                const auto contact =
-                    ProjectBannerWorldContact(from, to, point, normal, pick.rayOutput.hitFraction, margin, {0, 0, 0});
-                const float distance = contact.position.distance2(point);
-                if (twoSided && !BannerRecoveryCorrectionAllowed(distance, scale)) {
-                    return;
-                }
-                if (distance < closest) {
-                    closest = distance;
-                    best = contact;
-                    found = true;
-                }
-            };
-            if (twoSided && (queryBudget < 2 || queries > 46)) {
-                continue;
-            }
-            support.wall.age = 0;
-            probe(rayStart, end);
-            if (twoSided) {
-                probe(end, rayStart);
-            }
-            if (found) {
-                support.wall.point = best.surface;
-                support.wall.normal = best.normal;
-                support.wall.active = true;
-                support.weights = weights;
-                resolve(face);
-            } else {
-                support.wall.active = false;
-            }
+        std::sort(order.begin(), order.end());
+        constexpr size_t kMaxColliderActors = 4;
+        if (order.size() > kMaxColliderActors) {
+            order.resize(kMaxColliderActors);
         }
-        for (int pass = 0; pass < 3; ++pass) {
-            for (unsigned face = firstFace; face < faceCount; ++face) {
-                if (instance.faceSupports[face].wall.active) {
-                    resolve(face);
-                }
-            }
-            for (size_t i = 10; i < 75; ++i) {
-                auto& wall = instance.wallSupports[i];
-                if (!bones[i] || !wall.active || bones[i]->m_rig.isStaticOrKinematicObject()) {
-                    continue;
-                }
-                if (!BannerWallSupportValid(positions[i], wall, margin, scale)) {
-                    wall.active = false;
-                    continue;
-                }
-                const auto held = HoldBannerWallContact(positions[i], wall.normal, wall.point, margin, velocities[i]);
-                positions[i] = held.position;
-                velocities[i] = held.velocity;
-            }
+        std::unordered_set<RE::FormID> wanted;
+        for (const auto& [rank, id] : order) {
+            wanted.insert(id);
         }
-        for (size_t i = 0; i < 75; ++i) {
-            if (bones[i] && !bones[i]->m_rig.isStaticOrKinematicObject()) {
-                auto tr = bones[i]->m_rig.getWorldTransform();
-                tr.setOrigin(positions[i]);
-                bones[i]->m_rig.setWorldTransform(tr);
-                bones[i]->m_rig.setInterpolationWorldTransform(tr);
-                bones[i]->m_rig.setLinearVelocity(velocities[i]);
-                bones[i]->m_rig.setInterpolationLinearVelocity(velocities[i]);
-            }
-            instance.previousPositions[i] = positions[i];
-        }
-    }
-
-    void BannerRuntime::CollideBannerWithWorld() {
-        auto* ui = RE::UI::GetSingleton();
-        if (m_loading || m_bannerInstances.empty() || !ui || ui->GameIsPaused()) {
-            return;
-        }
-        const float havokScale = RE::bhkWorld::GetWorldScale();
-        int faceQueryBudget = 192;
-        int recoveryBudget = 192;
-        const size_t first = m_worldProbeCursor++ % m_bannerInstances.size();
-        for (size_t ordinal = 0; ordinal < m_bannerInstances.size(); ++ordinal) {
-            auto& instance = m_bannerInstances[(first + ordinal) % m_bannerInstances.size()];
-            auto owner = instance.reference.get();
-            if (!owner || !instance.system || !instance.root) {
+        for (auto it = m_actorColliders.begin(); it != m_actorColliders.end();) {
+            if (wanted.contains(it->first)) {
+                ++it;
                 continue;
             }
-            auto* cell = owner->GetParentCell();
-            auto* world = cell ? cell->GetbhkWorld() : nullptr;
-            if (!world) {
-                continue;
+            for (const auto& entry : it->second) {
+                api->removeCapsuleCollider(entry.handle);
             }
-            if (instance.recoveryNormal.length2() < .5f) {
-                auto* a = instance.bones[0];
-                auto* b = instance.bones[4];
-                auto* c = instance.bones[70];
-                if (a && b && c) {
-                    BannerRecoveryFrame(
-                        a->m_rig.getWorldTransform().getOrigin(), b->m_rig.getWorldTransform().getOrigin(),
-                        c->m_rig.getWorldTransform().getOrigin(), instance.recoveryNormal, instance.recoveryDown);
-                }
-            }
-            const auto faceStarts = instance.previousPositions;
-            std::array<bool, 88> checkedThisFrame{};
-            int recoveryQueries = 0;
-            bool recovered = false;
-            const int recoveryAllowance = std::min(12, std::max(2, 192 / int(m_bannerInstances.size()))) & ~1;
-            const unsigned recoveryBegin = instance.recoveryProbeCursor;
-            instance.recoveryProbeCursor += 6;
-            for (size_t scan = 0; scan < 88; ++scan) {
-                const size_t index = (recoveryBegin + scan) % 88;
-                const float margin = std::max(.25f, (index < 75 ? .75f : 1.25f) * instance.root->world.scale);
-                auto* bone = instance.bones[index];
-                if (!bone) {
+            it = m_actorColliders.erase(it);
+        }
+        for (const auto& [rank, id] : order) {
+            const auto& shapes = m_colliderShapes.at(id);
+            auto& entries = m_actorColliders[id];
+            std::vector<ActorCollider> kept;
+            for (const auto& shape : shapes) {
+                if (!shape.node) {
                     continue;
                 }
-                if (index < 10) {
-                    instance.wallSupports[index].active = false;
-                    instance.previousPositions[index] = bone->m_rig.getWorldTransform().getOrigin();
+                auto found = std::find_if(entries.begin(), entries.end(), [&](const ActorCollider& entry) {
+                    return entry.identity == shape.identity && entry.node == shape.node;
+                });
+                if (found != entries.end()) {
+                    if (distinct(found->a, shape.localA, .5f) || distinct(found->b, shape.localB, .5f) ||
+                        std::abs(found->radius - shape.localRadius) > .1f) {
+                        api->setCapsuleCollider(found->handle, BP::ToVec3(shape.localA), BP::ToVec3(shape.localB),
+                                                shape.localRadius);
+                        found->a = shape.localA;
+                        found->b = shape.localB;
+                        found->radius = shape.localRadius;
+                    }
+                    kept.push_back(std::move(*found));
+                    entries.erase(found);
                     continue;
                 }
-                auto position = bone->m_rig.getWorldTransform().getOrigin();
-                auto& history = instance.worldSweeps[index];
-                const bool checkMotion = history.due(position, m_worldProbeCursor, index + owner->GetFormID(),
-                                                     instance.wallSupports[index].active);
-                checkedThisFrame[index] = checkMotion || !instance.worldContactInitialized;
-                const auto start = history.checked;
-                const auto motion = position - start;
-                auto& support = instance.wallSupports[index];
-                support.age += std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, 0.1f);
-                bool refreshSupport = false;
-                if (support.active && !bone->m_rig.isStaticOrKinematicObject()) {
-                    if (!BannerWallSupportValid(position, support, margin, instance.root->world.scale)) {
-                        support.active = false;
-                    } else {
-                        const auto held = HoldBannerWallContact(position, support.normal, support.point, margin,
-                                                                bone->m_rig.getLinearVelocity());
-                        position = held.position;
-                        auto transform = bone->m_rig.getWorldTransform();
-                        transform.setOrigin(position);
-                        bone->m_rig.setWorldTransform(transform);
-                        bone->m_rig.setInterpolationWorldTransform(transform);
-                        bone->m_rig.setLinearVelocity(held.velocity);
-                        bone->m_rig.setInterpolationLinearVelocity(held.velocity);
-                        refreshSupport = support.age >= (.20f + .10f * float((index * 37) % 101) / 100.f);
-                    }
-                }
-                const bool sweep =
-                    checkMotion && !support.active && motion.length2() > 0.0004f && motion.length2() < 40000.0f;
-                if (instance.worldContactInitialized && !bone->m_rig.isStaticOrKinematicObject() &&
-                    (sweep || refreshSupport)) {
-                    const auto rayStart = refreshSupport ? position + support.normal * (margin + 1) : start;
-                    const auto end = refreshSupport ? position - support.normal * (margin + 1)
-                                                    : position + motion.normalized() * margin;
-                    RE::bhkPickData pick{};
-                    pick.rayOutput.Reset();
-                    pick.rayInput.from = RE::hkVector4(convertBt(rayStart * havokScale));
-                    pick.rayInput.to = RE::hkVector4(convertBt(end * havokScale));
-                    pick.ray = pick.rayInput.to - pick.rayInput.from;
-                    pick.rayInput.enableShapeCollectionFilter = true;
-                    pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kClutter);
-
-                    if (BP::PickBannerSolid(world, pick)) {
-                        alignas(16) float components[4];
-                        _mm_store_ps(components, pick.rayOutput.normal.quad);
-                        btVector3 normal(components[0], components[1], components[2]);
-                        if (BannerWorldEntryHit(rayStart, end, normal)) {
-                            const auto contact =
-                                ProjectBannerWorldContact(rayStart, end, position, normal, pick.rayOutput.hitFraction,
-                                                          margin, bone->m_rig.getLinearVelocity());
-                            position = contact.position;
-                            support.point = contact.surface;
-                            support.normal = contact.normal;
-                            support.age = 0;
-                            support.active = true;
-                            auto transform = bone->m_rig.getWorldTransform();
-                            transform.setOrigin(position);
-                            bone->m_rig.setWorldTransform(transform);
-                            bone->m_rig.setInterpolationWorldTransform(transform);
-                            bone->m_rig.setLinearVelocity(contact.velocity);
-                            bone->m_rig.setInterpolationLinearVelocity(contact.velocity);
-                        } else {
-                            if (refreshSupport) {
-                                support.active = false;
-                            }
-                        }
-                    } else if (refreshSupport) {
-                        support.active = false;
-                    }
-                }
-                if (index < 75 && !support.active && !bone->m_rig.isStaticOrKinematicObject() &&
-                    (!instance.worldContactInitialized ||
-                     support.age >= (.12f + .06f * float((index * 37) % 101) / 100.f)) &&
-                    recoveryQueries + 2 <= recoveryAllowance && recoveryBudget >= 2) {
-                    const unsigned axis = (recoveryBegin / 88) % 4;
-                    auto direction = instance.recoveryNormal;
-                    if (axis == 2) {
-                        direction = instance.recoveryDown;
-                    } else if (axis == 3) {
-                        direction = instance.recoveryNormal.cross(instance.recoveryDown);
-                    }
-                    if (direction.length2() < .5f) {
-                        continue;
-                    }
-                    direction.normalize();
-                    const float depth = std::clamp(48.f * instance.root->world.scale, 24.f, 160.f);
-                    bool found = false;
-                    float closest = std::numeric_limits<float>::max();
-                    BannerWorldContact best{};
-                    std::array<BannerWorldContact, 2> enclosedContacts{};
-                    std::array<const RE::hkpCollidable*, 2> enclosedSolids{};
-                    for (int side : {-1, 1}) {
-                        const auto from = position + direction * (depth * float(side));
-                        const auto to = position - direction * (depth * float(side));
-                        RE::bhkPickData recovery{};
-                        recovery.rayOutput.Reset();
-                        recovery.rayInput.from = RE::hkVector4(convertBt(from * havokScale));
-                        recovery.rayInput.to = RE::hkVector4(convertBt(to * havokScale));
-                        recovery.ray = recovery.rayInput.to - recovery.rayInput.from;
-                        recovery.rayInput.enableShapeCollectionFilter = true;
-                        recovery.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kClutter);
-                        ++recoveryQueries;
-                        --recoveryBudget;
-
-                        if (BP::PickBannerSolid(world, recovery)) {
-                            alignas(16) float components[4];
-                            _mm_store_ps(components, recovery.rayOutput.normal.quad);
-                            btVector3 normal(components[0], components[1], components[2]);
-                            if (!BannerWorldEntryHit(from, to, normal)) {
-                                continue;
-                            }
-                            const auto contact =
-                                ProjectBannerWorldContact(from, to, position, normal, recovery.rayOutput.hitFraction,
-                                                          margin, bone->m_rig.getLinearVelocity());
-                            const float displacement = contact.position.distance2(position);
-                            const size_t sideIndex = side < 0 ? 0 : 1;
-                            enclosedContacts[sideIndex] = contact;
-                            enclosedSolids[sideIndex] = recovery.rayOutput.rootCollidable;
-                            if (!BannerRecoveryCorrectionAllowed(displacement, instance.root->world.scale)) {
-                                continue;
-                            }
-                            if (displacement < closest) {
-                                best = contact;
-                                closest = displacement;
-                                found = true;
-                            }
-                        }
-                    }
-                    if (enclosedSolids[0] && enclosedSolids[1] &&
-                        BannerEnclosedRecoveryAllowed(position, enclosedContacts[0], enclosedContacts[1],
-                                                      enclosedSolids[0] == enclosedSolids[1],
-                                                      instance.root->world.scale)) {
-                        for (const auto& contact : enclosedContacts) {
-                            const float displacement = contact.position.distance2(position);
-                            if (displacement < closest) {
-                                best = contact;
-                                closest = displacement;
-                                found = true;
-                            }
-                        }
-                    }
-                    support.age = 0;
-                    if (found && closest > .000001f) {
-                        position = best.position;
-                        support.point = best.surface;
-                        support.normal = best.normal;
-                        support.active = true;
-                        auto transform = bone->m_rig.getWorldTransform();
-                        transform.setOrigin(position);
-                        bone->m_rig.setWorldTransform(transform);
-                        bone->m_rig.setInterpolationWorldTransform(transform);
-                        bone->m_rig.setLinearVelocity(best.velocity);
-                        bone->m_rig.setInterpolationLinearVelocity(best.velocity);
-                        recovered = true;
-                    }
-                }
-                instance.previousPositions[index] = position;
-                if (support.active) {
-                    checkedThisFrame[index] = true;
+                hdt::CapsuleColliderDesc desc;
+                desc.node = shape.node.get();
+                desc.a = BP::ToVec3(shape.localA);
+                desc.b = BP::ToVec3(shape.localB);
+                desc.radius = shape.localRadius;
+                desc.sweep = shape.sweep;
+                if (const auto handle = api->addCapsuleCollider(desc)) {
+                    kept.push_back({shape.identity, handle, shape.node, shape.localA, shape.localB, shape.localRadius});
                 }
             }
-            const auto beforeFaceCorrection = instance.previousPositions;
-            if (recovered) {
-                for (auto& face : instance.faceSupports) {
-                    face.wall.active = false;
-                }
-            } else {
-                const int allowance = std::min(faceQueryBudget, std::max(2, 192 / int(m_bannerInstances.size())));
-                int localBudget = allowance;
-                CollideBannerFaces(instance, world, faceStarts, localBudget);
-                faceQueryBudget -= allowance - localBudget;
+            for (const auto& stale : entries) {
+                api->removeCapsuleCollider(stale.handle);
             }
-            for (size_t i = 10; i < 88; ++i) {
-                if (instance.bones[i]) {
-                    const auto finalPosition = instance.bones[i]->m_rig.getWorldTransform().getOrigin();
-                    if (checkedThisFrame[i] || instance.wallSupports[i].active) {
-                        instance.worldSweeps[i].commit(finalPosition);
-                    } else {
-                        instance.worldSweeps[i].checked += finalPosition - beforeFaceCorrection[i];
-                    }
-                }
-            }
-            instance.worldContactInitialized = true;
+            entries = std::move(kept);
         }
     }
 }

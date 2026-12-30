@@ -12,6 +12,10 @@
 #include <fstream>
 #include <string>
 
+inline ID3D11ShaderResourceView* BannerNativeView(auto* view) {
+    return reinterpret_cast<ID3D11ShaderResourceView*>(view);
+}
+
 namespace hdt {
     struct BannerAlphaImage {
         uint32_t width = 0, height = 0;
@@ -354,7 +358,7 @@ namespace hdt {
             return false;
         }
         Microsoft::WRL::ComPtr<ID3D11Device> device;
-        source->rendererTexture->resourceView->GetDevice(&device);
+        BannerNativeView(source->rendererTexture->resourceView)->GetDevice(&device);
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
         device->GetImmediateContext(&context);
         auto* lock = reinterpret_cast<CRITICAL_SECTION*>(&renderer->GetLock());
@@ -372,7 +376,7 @@ namespace hdt {
         } guard(lock);
 
         D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
-        source->rendererTexture->resourceView->GetDesc(&sourceView);
+        BannerNativeView(source->rendererTexture->resourceView)->GetDesc(&sourceView);
         if (sourceView.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) {
             return false;
         }
@@ -383,7 +387,7 @@ namespace hdt {
             sourceView.Format == DXGI_FORMAT_BC2_UNORM_SRGB || sourceView.Format == DXGI_FORMAT_BC3_UNORM_SRGB ||
             sourceView.Format == DXGI_FORMAT_BC7_UNORM_SRGB;
         Microsoft::WRL::ComPtr<ID3D11Resource> sourceResource;
-        source->rendererTexture->resourceView->GetResource(&sourceResource);
+        BannerNativeView(source->rendererTexture->resourceView)->GetResource(&sourceResource);
         Microsoft::WRL::ComPtr<ID3D11Texture2D> sourceImage;
         if (FAILED(sourceResource.As(&sourceImage))) {
             return false;
@@ -452,8 +456,8 @@ namespace hdt {
         auto* target = slot->rendererTexture;
         auto* oldView = target->resourceView;
         auto* oldResource = target->texture;
-        target->texture = texture.Detach();
-        target->resourceView = view.Detach();
+        target->texture = reinterpret_cast<decltype(target->texture)>(texture.Detach());
+        target->resourceView = reinterpret_cast<decltype(target->resourceView)>(view.Detach());
         target->width = uint16_t(desc.Width);
         target->height = uint16_t(desc.Height);
         target->mips = uint8_t(desc.MipLevels);
@@ -562,8 +566,8 @@ namespace hdt {
         auto* target = slot->rendererTexture;
         auto* oldView = target->resourceView;
         auto* oldResource = target->texture;
-        target->texture = texture.Detach();
-        target->resourceView = view.Detach();
+        target->texture = reinterpret_cast<decltype(target->texture)>(texture.Detach());
+        target->resourceView = reinterpret_cast<decltype(target->resourceView)>(view.Detach());
         target->width = uint16_t(desc.Width);
         target->height = uint16_t(desc.Height);
         target->mips = uint8_t(desc.MipLevels);

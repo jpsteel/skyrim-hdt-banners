@@ -203,13 +203,12 @@ namespace hdt {
                      : "|instant");
         auto& donor = m_damageTextureModels[cacheKey];
         if (!donor) {
-            static std::unordered_map<std::string, size_t> slots;
-            auto [slot, added] = slots.try_emplace(cacheKey, slots.size());
+            auto [slot, added] = m_damageSlots.try_emplace(cacheKey, m_damageSlots.size());
             if (slot->second >= 512) {
                 logger::error("Runtime alpha slot pool full");
                 return false;
             }
-            const auto path = fmt::format("meshes\\bannerphysics\\fsmpdamage\\slots\\slot_{:03}.nif", slot->second);
+            const auto path = std::format("meshes\\bannerphysics\\fsmpdamage\\slots\\slot_{:03}.nif", slot->second);
             RE::NiPointer<RE::NiNode> loaded;
             RE::BSModelDB::DBTraits::ArgsType args;
             auto result = RE::BSModelDB::Demand(path.c_str() + 7, loaded, args);
@@ -240,14 +239,14 @@ namespace hdt {
             }
             slotPrivate->CopyMembers(slotMaterial);
             const auto slotPath =
-                fmt::format("textures\\bannerphysics\\fsmpdamage\\slots\\slot_{:03}.dds", slot->second);
+                std::format("textures\\bannerphysics\\fsmpdamage\\slots\\slot_{:03}.dds", slot->second);
             slotSet->SetTexturePath(RE::BSTextureSet::Texture::kDiffuse, slotPath.c_str());
             auto* prepared = static_cast<RE::BSLightingShaderMaterialBase*>(slotPrivate.get());
             prepared->textureSet = slotSet;
             prepared->OnLoadTextureSet(0, slotSet.get());
             prop->SetMaterial(slotPrivate.get(), true);
             slotMaterial = static_cast<RE::BSLightingShaderMaterialBase*>(prop->material);
-            const auto expected = fmt::format("slot_{:03}.dds", slot->second);
+            const auto expected = std::format("slot_{:03}.dds", slot->second);
             const std::string actual =
                 slotMaterial && slotMaterial->diffuseTexture ? slotMaterial->diffuseTexture->name.c_str() : "";
             if (actual.size() < expected.size() || actual.substr(actual.size() - expected.size()) != expected) {
@@ -304,7 +303,7 @@ namespace hdt {
         ID3D11Resource* loadedResource = nullptr;
         ID3D11Texture2D* loadedImage = nullptr;
         D3D11_TEXTURE2D_DESC loadedDesc{};
-        loadedGPU->resourceView->GetResource(&loadedResource);
+        BannerNativeView(loadedGPU->resourceView)->GetResource(&loadedResource);
         if (loadedResource) {
             if (SUCCEEDED(loadedResource->QueryInterface(__uuidof(ID3D11Texture2D),
                                                          reinterpret_cast<void**>(&loadedImage)))) {
@@ -393,7 +392,7 @@ namespace hdt {
             part.wearTexture = donorMaterial->diffuseTexture;
             auto& ranks = m_damageWearRanks[cacheKey];
             if (!ranks) {
-                ranks = part.wearTexture->rendererTexture->resourceView;
+                ranks = BannerNativeView(part.wearTexture->rendererTexture->resourceView);
             }
             part.wearRanks = ranks;
             const unsigned initialCutoff = state.completedStage >= desiredStage ? 254 : 0;
@@ -529,7 +528,6 @@ namespace hdt {
                     continue;
                 }
                 const bool firstTry = state.root.get() != root || state.appliedStage != desiredStage;
-                state.root = hdt::make_nismart(root);
                 if (state.appliedStage != desiredStage) {
                     state.transitionAge = state.completedStage >= desiredStage ? kBannerWearTransitionSeconds : 0;
                 }
@@ -559,6 +557,7 @@ namespace hdt {
                     }
                     ++ordinal;
                 }
+                state.root = hdt::make_nismart(root);
                 state.applied = complete && ordinal > 0;
             }
             if (state.applied) {

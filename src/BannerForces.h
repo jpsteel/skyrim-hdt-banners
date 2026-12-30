@@ -56,19 +56,6 @@ namespace hdt {
         return std::clamp(speed * 0.08f, 120.0f, 400.0f);
     }
 
-    inline bool BannerArrowSurfacePinTarget(const btVector3& start, const btVector3& end, btVector3 normal,
-                                            float fraction, float clearance, btVector3& target) {
-        if (normal.length2() < 0.0001f || fraction < 0 || fraction > 1) {
-            return false;
-        }
-        normal.normalize();
-        if (normal.dot(end - start) > 0) {
-            normal = -normal;
-        }
-        target = start + (end - start) * fraction + normal * clearance;
-        return true;
-    }
-
     inline bool BannerArrowShaftContains(const btVector3& point, const btVector3& center, btVector3 direction,
                                          float halfLength) {
         if (direction.length2() < 0.0001f || !std::isfinite(halfLength) || halfLength <= 0) {
@@ -117,6 +104,7 @@ namespace hdt {
         }
         return true;
     }
+
 }
 
 namespace hdt {
@@ -133,15 +121,6 @@ namespace hdt {
         return true;
     }
 
-    inline std::array<float, 2> BannerRopeImpactWeights(float along, bool mobileA, bool mobileB) {
-        std::array<float, 2> weights{mobileA ? 1.f - along : 0.f, mobileB ? along : 0.f};
-        const float sum = weights[0] + weights[1];
-        if (sum > 0) {
-            weights[0] /= sum;
-            weights[1] /= sum;
-        }
-        return weights;
-    }
 }
 
 namespace hdt {
@@ -192,16 +171,6 @@ namespace hdt {
         return true;
     }
 
-    inline btVector3 BannerMagicKick(const btVector3& velocity, btVector3 direction, float speed, float weight) {
-        if (!std::isfinite(direction.length2()) || direction.length2() < .0001f || !std::isfinite(speed) ||
-            !std::isfinite(weight)) {
-            return {0, 0, 0};
-        }
-        direction.normalize();
-        const float add =
-            std::min(std::max(0.f, 8000.f - velocity.dot(direction)), std::clamp(speed * weight, 0.f, 6000.f));
-        return direction * add;
-    }
 }
 
 #endif
